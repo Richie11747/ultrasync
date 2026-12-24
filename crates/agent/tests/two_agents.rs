@@ -126,3 +126,65 @@ mod jobs {
         assert!(e.to_string().contains("2 of 2"), "{e:#}");
     }
 }
+
+mod commands {
+    use super::*;
+    use std::fs;
+    use usync_jobs::run;
+
+    async fn pair() -> (Node, Node, tempfile::TempDir) {
+        let ((a, _), (b, _)) = (node("A").await, node("B").await);
+        b.home.save_peer(a.peer.clone()).unwrap();
+        let mut c = b.home.config().unwrap();
+        c.commands = true;
+        b.home.save_config(&c).unwrap();
+        (a, b, tempfile::tempdir().unwrap())
+    }
+
+    #[tokio::test]
+    async fn changes_come_back_and_deletions_go_over() {
+        let (a, b, d) = pair().await;
+        let p = |n: &str| d.path().join(n);
+        fs::create_dir(p("sub")).unwrap();
+        fs::write(p("sub/in.txt"), "one").unwrap();
+        fs::write(p("gone.txt"), "x").unwrap();
+        fs::write(p(".gitignore"), "*.bin\n").unwrap();
+        fs::write(p("private.bin"), "x").unwrap();
+        let go = |line: &'static str, get: Vec<String>| {
+            let (home, peer, root) = (a.home.clone(), b.peer.clone(), d.path().to_path_buf());
+            async move { run::remote(&home, &peer, &root, line, &get).await.unwrap() }
+        };
+        let line = "(if exist private.bin exit 9) & copy sub\\in.txt out.txt & echo two>sub\\in.txt & echo b>r.bin & exit 5";
+        assert_eq!(go(line, vec!["r.bin".into()]).await, 5);
+        assert_eq!(fs::read_to_string(p("out.txt")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(p("sub/in.txt")).unwrap().trim(), "two");
+        assert!(p("r.bin").exists());
+        fs::remove_file(p("gone.txt")).unwrap();
+        assert_eq!(go("if exist gone.txt (exit 1) else (exit 0)", vec![]).await, 0);
+        // Ignored files of the other PC survive, so builds there stay quick.
+        assert_eq!(go("if exist r.bin (exit 0) else (exit 1)", vec![]).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_edit_made_meanwhile_is_kept() {
+        let (a, b, d) = pair().await;
+        let f = d.path().join("a.txt");
+        fs::write(&f, "old").unwrap();
+        let edit = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            fs::write(&f, "mine").unwrap();
+        };
+        let cmd = run::remote(&a.home, &b.peer, d.path(), "ping -n 4 127.0.0.1 >nul & echo theirs>a.txt", &[]);
+        assert_eq!(tokio::join!(cmd, edit).0.unwrap(), 0);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(d.path().join("a.txt.from-other-pc")).unwrap().trim(), "theirs");
+    }
+
+    #[tokio::test]
+    async fn refused_unless_allowed() {
+        let (a, b, d) = pair().await;
+        b.home.save_config(&usync_core::Config { commands: false, ..b.home.config().unwrap() }).unwrap();
+        let e = run::remote(&a.home, &b.peer, d.path(), "echo x>x", &[]).await.unwrap_err();
+        assert!(e.downcast_ref::<run::NotStarted>().is_some() && format!("{e:#}").contains("not allowed"), "{e:#}");
+    }
+}

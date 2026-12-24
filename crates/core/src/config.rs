@@ -23,6 +23,8 @@ pub struct Config {
     pub pair_port: u16,
     /// Programs that paired PCs may run here, by name. Empty by default.
     pub programs: BTreeMap<String, PathBuf>,
+    /// Whether paired PCs may run any command here. Off by default.
+    pub commands: bool,
 }
 
 impl Default for Config {
@@ -32,6 +34,7 @@ impl Default for Config {
             port: DEFAULT_PORT,
             pair_port: DEFAULT_PAIR_PORT,
             programs: BTreeMap::new(),
+            commands: false,
         }
     }
 }

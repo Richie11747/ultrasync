@@ -4,6 +4,8 @@ Joins two Windows PCs into one small cluster:
 
 - **Shared work.** Converting a video or processing many files runs on both PCs
   at once and finishes sooner.
+- **Commands on the other PC.** Builds, tests and other heavy commands can run
+  there, by hand or automatically when this PC is busy.
 - **Shared memory for AI.** A model too large for either PC can run on both.
 
 **Status: early development.** Tested so far only with two agents on a single
@@ -67,6 +69,33 @@ over a slow network, light work is faster on one PC (compare with `--alone`).
 By default `usync video` uses the hardware encoder of each PC (Intel, NVIDIA or
 AMD; only Intel is tested so far). A single video then stays on one PC, because
 that is faster than splitting it between two processors.
+
+### Commands on the other PC
+
+    usync commands on                    # on the PC that helps, see SECURITY.md
+
+    usync run -- npm test                # in the project folder on the other one
+    usync run --auto -- cargo test       # there only if this PC is busy
+    usync run --get target/release/app.exe -- cargo build --release
+
+The folder is copied there (later only the changes), the output appears here, and
+changed files come back. Files in `.gitignore`, `.git` and folders such as
+`node_modules` and `target` are not copied, so the command may have to install
+dependencies first. The needed tools must be installed there. Commands cannot ask
+for input. If you edit a file while the command changes it too, yours is kept and
+the other one is saved as `.from-other-pc`.
+
+`--auto` uses the other PC when the processor here is over 60 % busy, or less than
+2 GB of memory is free, and the other PC is better off.
+
+#### With Claude Code or another coding agent
+
+Add this to the `CLAUDE.md` of your project:
+
+    Run heavy commands (builds, test suites) through the helper PC:
+    C:\usync\usync.exe run --auto -- <command>
+    Files in .gitignore are not copied there. Bring back ignored results with
+    --get <path>.
 
 ### AI models
 

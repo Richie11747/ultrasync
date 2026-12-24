@@ -98,6 +98,7 @@ async fn dispatch(home: &Home, workers: &Workers, s: &mut TlsStream<TcpStream>, 
             frame::write(s, &Reply::Ok).await?;
             probe::send(s, bytes).await?;
         }
+        OpenKind::Run(run) => usync_jobs::run::serve(home, s, run).await?,
         OpenKind::Job(job) => usync_jobs::remote::serve(home, s, job).await?,
         OpenKind::Worker { engine } => worker(home, workers, s, &engine).await?,
         OpenKind::Tunnel { worker } => {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
 pub const MAX_FRAME: u32 = 64 * 1024;
@@ -42,6 +42,31 @@ pub enum OpenKind {
     /// server sends `Running` every [`HEARTBEAT`], then `Done` and the output,
     /// or `Failed`.
     Job(Job),
+    /// Run a command line in a copy of a project. After `Ok` the client sends
+    /// a [`FileInfo`] per file, the server answers with `Need` until an empty
+    /// one, and the client sends the content of those files. Then come `Output`
+    /// with raw bytes, one `Exit`, `File` with raw bytes for each change, and
+    /// `Ok`. The server may send `Running` between any of its messages.
+    Run(Run),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    /// 32 hex digits that stay the same for one folder of one PC.
+    pub project: String,
+    pub line: String,
+    pub files: u32,
+    /// Files or folders to send back even if they are ignored.
+    pub get: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileInfo {
+    /// Relative, with forward slashes.
+    pub path: String,
+    pub size: u64,
+    /// BLAKE3 in hex.
+    pub hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +89,11 @@ pub enum Reply {
     Running,
     Done { bytes: u64 },
     Failed(String),
+    /// Numbers of files in the order the client listed them.
+    Need(Vec<u32>),
+    Output { bytes: u64 },
+    Exit { code: i32 },
+    File(FileInfo),
     Error(String),
 }
 

@@ -16,7 +16,7 @@ use usync_core::{
 use usync_net::{client, frame};
 
 /// Copies exactly `bytes`, and fails when the other side stops moving.
-async fn copy(r: &mut (impl AsyncRead + Unpin), w: &mut (impl AsyncWrite + Unpin), mut bytes: u64) -> Result<()> {
+pub(crate) async fn copy(r: &mut (impl AsyncRead + Unpin), w: &mut (impl AsyncWrite + Unpin), mut bytes: u64) -> Result<()> {
     let mut buf = vec![0; 256 * 1024];
     while bytes > 0 {
         let want = bytes.min(buf.len() as u64) as usize;

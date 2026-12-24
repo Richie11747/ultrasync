@@ -26,6 +26,13 @@ pub fn run(home: &Home) -> Result<()> {
             Err(e) => println!("  ! {e:#}"),
         }
         autostart(true)?;
+        println!("\nThe other PC can also run any command here, for example builds and tests.");
+        println!("Allow this only if nobody else uses that PC: it gives full control of your account here.");
+        let on = ask("Allow all commands? [y/N] ")?.unwrap_or_default().to_lowercase();
+        let mut config = home.config()?;
+        config.commands = matches!(on.as_str(), "y" | "yes" | "a" | "ano" | "áno");
+        home.save_config(&config)?;
+        println!("{}", if config.commands { "Allowed." } else { "Not allowed. Change it with: usync commands on" });
     }
     println!("\nSetup finished. Check of this PC:");
     crate::doctor::run()

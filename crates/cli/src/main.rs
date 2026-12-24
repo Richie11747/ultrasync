@@ -14,9 +14,10 @@ use std::{
 use tokio::net::TcpListener;
 use usync_core::{
     protocol::{OpenKind, Reply},
+    sysinfo::SystemInfo,
     Home, Peer,
 };
-use usync_jobs::{map, video};
+use usync_jobs::{map, run, video};
 use usync_net::{client, discovery, pairing, probe};
 
 /// Joins two Windows PCs into one small cluster.
@@ -117,6 +118,28 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Run a command in a copy of this folder on the other PC.
+    ///
+    /// Shows its output here and brings back the files it changed. Files in
+    /// .gitignore are not copied. Example: usync run --auto -- cargo test
+    Run {
+        /// Use the other PC only when this one is short of power or memory.
+        #[arg(long)]
+        auto: bool,
+        /// Project folder, instead of the current one.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Also bring back this ignored file or folder, e.g. target/release/app.exe
+        #[arg(long)]
+        get: Vec<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Let paired PCs run any command on this PC, or stop that.
+    Commands {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Let paired PCs run a program on this PC, for example ffmpeg.
     Allow { program: String },
     /// Take that permission back.
@@ -131,7 +154,7 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::open(cli.home)?;
-    usync_ai::job::end_children_with_us()?;
+    usync_core::job::end_children_with_us()?;
     let Some(command) = cli.command else {
         return menu::run(home.path()).await;
     };
@@ -195,6 +218,17 @@ async fn main() -> Result<()> {
             report(&s, start);
             Ok(())
         }
+        Command::Run { auto, dir, get, command } => {
+            let code = run_command(&home, auto, &dir, &get, &command_line(&command)).await?;
+            std::process::exit(code)
+        }
+        Command::Commands { state } => {
+            let mut config = home.config()?;
+            config.commands = state == "on";
+            home.save_config(&config)?;
+            println!("Paired PCs {} run commands here.", if config.commands { "may now" } else { "may not" });
+            Ok(())
+        }
         Command::Allow { program } => {
             let (name, path) = usync_jobs::program::allow(&home, &program)?;
             println!("Paired PCs may now run {name} here ({}).", path.display());
@@ -212,6 +246,50 @@ async fn main() -> Result<()> {
         Command::Doctor => doctor::run(),
         Command::Firewall => menu::firewall(),
     }
+}
+
+async fn run_command(home: &Home, auto: bool, dir: &Path, get: &[String], line: &str) -> Result<i32> {
+    if !auto {
+        return run::remote(home, &peers(home)?[0], dir, line, get).await;
+    }
+    let Some(peer) = home.peers()?.into_iter().next() else { return run::local(dir, line).await };
+    let here = tokio::task::spawn_blocking(SystemInfo::collect).await?;
+    // Asking the other PC takes time, so only when there is a reason to.
+    if here.cpu_load <= 60.0 && here.ram_available >= 2_000_000_000 {
+        return run::local(dir, line).await;
+    }
+    let reason = match client::open(home, &peer, OpenKind::Info).await {
+        Ok((_, Reply::Info { system, .. })) => run::overloaded(&here, &system),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("usync: running here, {} is not available: {e:#}", peer.name);
+            None
+        }
+    };
+    let Some(reason) = reason else { return run::local(dir, line).await };
+    eprintln!("usync: {reason}, using {}", peer.name);
+    match run::remote(home, &peer, dir, line, get).await {
+        Err(e) if e.downcast_ref::<run::NotStarted>().is_some() => {
+            eprintln!("usync: running here instead, {e:#}");
+            run::local(dir, line).await
+        }
+        r => r,
+    }
+}
+
+/// One argument is taken as a whole command line, several are joined again.
+fn command_line(args: &[String]) -> String {
+    if let [line] = args {
+        return line.clone();
+    }
+    let quote = |a: &String| {
+        if a.is_empty() || a.contains([' ', '\t', '&', '|', '<', '>', '^', '(', ')', '"']) {
+            format!("\"{}\"", a.replace('"', "\\\""))
+        } else {
+            a.clone()
+        }
+    };
+    args.iter().map(quote).collect::<Vec<_>>().join(" ")
 }
 
 fn helpers(home: &Home, alone: bool) -> Result<Vec<Peer>> {
@@ -292,7 +370,7 @@ async fn agent(home: Home) -> Result<()> {
     let fp = home.identity()?.fingerprint();
     let _announcement = discovery::announce_agent(&config.name, fp, config.port)
         .inspect_err(|e| eprintln!("automatic discovery is off: {e:#}"));
-    usync_ai::job::stay_awake();
+    usync_core::job::stay_awake();
     println!("{} is ready on port {}. Keep this window open.", config.name, config.port);
     tokio::select! {
         r = usync_agent::serve(home, listener) => r,
@@ -407,6 +485,13 @@ async fn bench(home: &Home) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn commands_are_joined_with_quotes_where_needed() {
+        let line = |a: &[&str]| super::command_line(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(line(&["cargo test && echo ok"]), "cargo test && echo ok");
+        assert_eq!(line(&["git", "commit", "-m", "a b"]), "git commit -m \"a b\"");
+    }
+
     #[test]
     fn wildcards() {
         let m = |p: &str, n: &str| super::matches(p.as_bytes(), n.as_bytes());

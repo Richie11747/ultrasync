@@ -13,7 +13,7 @@ task coordinates it.
 | `net` | discovery (mDNS), pairing, TLS, tunnel, link measurement |
 | `planner` | decides where a model runs; pure functions |
 | `ai` | installs and runs llama.cpp, downloads models, reads GGUF headers |
-| `jobs` | shares files between the PCs, converts videos |
+| `jobs` | shares files between the PCs, converts videos, runs commands in a copied project |
 | `agent` | serves the paired PC |
 | `cli` | commands |
 
@@ -35,6 +35,10 @@ task coordinates it.
 - **Videos are cut at key frames without re-encoding**, converted in pieces and
   joined. The sound is converted once, in one piece. The number of frames is
   compared before the result is saved.
+- **A command runs in a mirror of the project.** File lists are compared by BLAKE3
+  hash and only differences are sent, in both directions. Build folders stay in the
+  mirror, so repeated builds are quick. If the connection ends, a job object ends
+  the command and everything it started.
 - **No TLS session resumption.** It would skip the certificate check and let an
   unpaired PC back in.
 

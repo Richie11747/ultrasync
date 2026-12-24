@@ -72,6 +72,29 @@ Rovnako sa dá rozdeliť práca s mnohými súbormi, napríklad zmenšenie fotie
 
     C:\usync\usync.exe map --to male --ext jpg fotky\*.png -- ffmpeg -i {in} -vf scale=1920:-1 {out}
 
+## 8. Príkazy na druhom PC
+
+Preklad programu, testy a iné ťažké príkazy môžu bežať na PC 2. Výpis vidíš na
+PC 1 a zmenené súbory sa vrátia.
+
+1. Na PC 2 pri nastavení (voľba **1**) povoľ všetky príkazy, alebo spusti
+   `C:\usync\usync.exe commands on`. PC 1 tým získa plnú kontrolu nad tvojím
+   účtom na PC 2, preto to povoľ iba medzi vlastnými počítačmi.
+2. Na PC 2 nainštaluj nástroje, ktoré projekt používa, napríklad Node.js.
+3. Na PC 1 zvoľ **11**, alebo v priečinku projektu spusti:
+
+       C:\usync\usync.exe run --auto -- npm test
+
+S `--auto` sa PC 2 použije, len keď je PC 1 vyťažený. Bez neho sa použije vždy.
+Súbory z `.gitignore` a priečinky ako `node_modules` sa neposielajú.
+
+**Claude Code:** do súboru `CLAUDE.md` v projekte pridaj:
+
+    Run heavy commands (builds, test suites) through the helper PC:
+    C:\usync\usync.exe run --auto -- <command>
+    Files in .gitignore are not copied there. Bring back ignored results with
+    --get <path>.
+
 ## Keď niečo nejde
 
 | Problém | Riešenie |
@@ -81,6 +104,7 @@ Rovnako sa dá rozdeliť práca s mnohými súbormi, napríklad zmenšenie fotie
 | Druhý PC je `offline` | Na PC 2 musí bežať voľba **4** a PC nesmie spať. |
 | Sieť má iba 100 Mbit/s | Vymeň kábel alebo skús iný port. |
 | `ffmpeg is not allowed there` | Na PC 2 zopakuj voľbu **1** a na poslednú otázku odpovedz `y`. |
+| `commands are not allowed there` | Na PC 2 spusti `C:\usync\usync.exe commands on`. |
 | Verzie nesedia (`protocol`) | Na oboch PC musí byť rovnaká verzia programu. |
 | Chýba Visual C++ runtime | Zopakuj voľbu **1** alebo ho nainštaluj [ručne](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
 | `not enough memory` | Zavri programy alebo zvoľ menší model. |

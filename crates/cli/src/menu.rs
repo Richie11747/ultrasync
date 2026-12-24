@@ -23,9 +23,9 @@ const MENU: &str = "
     6  Show the other PC and measure the connection
     7  Download an AI model
     8  Run an AI model
-
     9  Convert videos
    10  Start usync with Windows: on or off
+   11  Run a command on the other PC
 
     0  Exit
 ";
@@ -61,6 +61,11 @@ pub async fn run(home: &Path) -> Result<()> {
                 let video = ask("Video or a folder with videos (drag it into this window): ")?.unwrap_or_default();
                 let best = ask("Fastest way with the graphics chip? n = slightly better quality, much slower [Y/n] ")?.unwrap_or_default();
                 usync(home, if best.eq_ignore_ascii_case("n") { vec!["video", &video, "--quality"] } else { vec!["video", &video] }.as_slice())
+            }
+            "11" => {
+                let dir = ask("Project folder (drag it into this window): ")?.unwrap_or_default();
+                let line = ask("Command: ")?.unwrap_or_default();
+                usync(home, &["run", "--dir", &dir, "--", &line])
             }
             "10" => {
                 let state = ask("on or off: ")?.unwrap_or_default();
