@@ -1,3 +1,4 @@
+use crate::lang::t;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use usync_core::sysinfo::SystemInfo;
@@ -40,7 +41,7 @@ pub fn run() -> Result<()> {
         s.cpu_load
     );
     if s.cpu_load > 30.0 {
-        println!("  ! Other programs are using the CPU, benchmarks will be too low now.");
+        println!("  ! {}", t("Other programs are using the CPU, benchmarks will be too low now.", "Procesor zaťažujú iné programy, merania teraz vyjdú horšie."));
     }
     if let Err(e) = usync_ai::engine::check_runtime() {
         println!("  ! {e}");
@@ -52,7 +53,7 @@ pub fn run() -> Result<()> {
     ensure!(out.status.success(), "reading network settings: {}", String::from_utf8_lossy(&out.stderr));
     let report: Report = serde_json::from_slice(&out.stdout).context("unexpected PowerShell output")?;
     if report.adapters.is_empty() {
-        println!("  ! No active network connection.");
+        println!("  ! {}", t("No active network connection.", "Žiadne aktívne pripojenie k sieti."));
     }
     for a in &report.adapters {
         println!("{} ({}): {} Mbit/s", a.name, a.description, a.speed / 1_000_000);
@@ -67,12 +68,18 @@ pub fn run() -> Result<()> {
 fn problems(a: &Adapter) -> Vec<&'static str> {
     let mut v = vec![];
     if a.wireless {
-        v.push("Wi-Fi has uneven latency. Use a network cable for AI models.");
+        v.push(t("Wi-Fi has uneven latency. Use a network cable for AI models.", "Wi-Fi má kolísavú odozvu. Pre AI modely použi kábel."));
     } else if a.speed < 1_000_000_000 {
-        v.push("Slower than 1 Gbit/s. Try a Cat5e or better cable, another port, or a direct cable between the PCs.");
+        v.push(t(
+            "Slower than 1 Gbit/s. Try a Cat5e or better cable, another port, or a direct cable between the PCs.",
+            "Pomalšie než 1 Gbit/s. Skús kábel Cat5e alebo lepší, iný port alebo priamy kábel medzi PC.",
+        ));
     }
     if a.category == Some(0) {
-        v.push("Public network: Windows blocks incoming connections until usync is allowed in the firewall.");
+        v.push(t(
+            "Public network: Windows blocks incoming connections until usync is allowed in the firewall (menu 1).",
+            "Verejná sieť: Windows blokuje prichádzajúce spojenia, kým usync nepovolíš vo firewalle (voľba 1).",
+        ));
     }
     v
 }

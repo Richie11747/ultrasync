@@ -1,8 +1,9 @@
 //! Runs a command line in a copy of the current folder on the other PC. Its
 //! output appears here, and files it created or changed come back.
 use crate::{
-    project::{self, Entry, Files},
+    project::{self, Entry, Files, Stamps},
     remote::copy,
+    task,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -19,6 +20,7 @@ use tokio::{
     net::TcpStream,
     process::Command,
     sync::mpsc,
+    task::JoinSet,
     time::{interval, timeout},
 };
 use tokio_rustls::server::TlsStream;
@@ -31,6 +33,10 @@ use usync_core::{
 use usync_net::{client, frame};
 
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+/// Files up to this size pass through memory instead of being streamed.
+const SMALL: u64 = 1 << 20;
+/// Files written at the same time. Virus scanners make each one slow.
+const WRITERS: usize = 16;
 /// Keeps a `Need` message below the frame limit.
 const NEED_CHUNK: usize = 5000;
 
@@ -47,7 +53,7 @@ fn shell(line: &str, dir: &Path) -> Command {
 
 /// Waits for `work` while telling the client that we are alive. Fails if the
 /// client leaves, which ends the work.
-async fn busy<T>(s: &mut TlsStream<TcpStream>, work: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn busy<T>(s: &mut TlsStream<TcpStream>, work: impl Future<Output = Result<T>>) -> Result<T> {
     let mut work = std::pin::pin!(work);
     let mut tick = interval(HEARTBEAT);
     loop {
@@ -59,7 +65,7 @@ async fn busy<T>(s: &mut TlsStream<TcpStream>, work: impl Future<Output = Result
     }
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await?
 }
 
@@ -81,8 +87,8 @@ pub async fn serve(home: &Home, s: &mut TlsStream<TcpStream>, run: Run) -> Resul
     let base = home.path().join("workspaces").join(&run.project);
     let root = base.join("files");
     fs::create_dir_all(&root)?;
-    let lock = fs::File::create(base.join("lock"))?;
-    ensure!(lock.try_lock().is_ok(), "another command is still running in this project there");
+    let lock = task::lock(&base)?;
+    task::ensure_collected(&base)?;
     frame::write(s, &Reply::Ok).await?;
 
     let mut wanted = Files::new();
@@ -116,21 +122,59 @@ pub async fn serve(home: &Home, s: &mut TlsStream<TcpStream>, run: Run) -> Resul
     }
     frame::write(s, &Reply::Need(vec![])).await?;
     let names: Vec<_> = wanted.iter().collect();
+    let mut writes = JoinSet::new();
     for i in need {
         let (name, e) = names[i as usize];
-        receive(s, &project::inside(&root, name)?, e.size).await?;
+        let to = project::inside(&root, name)?;
+        if e.size > SMALL {
+            receive(s, &to, e.size).await?;
+            continue;
+        }
+        let mut data = vec![0; e.size as usize];
+        timeout(HEARTBEAT_LIMIT, s.read_exact(&mut data)).await.context("the transfer stalled")??;
+        if writes.len() >= WRITERS {
+            writes.join_next().await.context("no writer")???;
+        }
+        // Half a file after a crash is no problem here: the next run compares
+        // the content and sends it again.
+        writes.spawn_blocking(move || {
+            fs::create_dir_all(to.parent().context("no folder")?)?;
+            fs::write(&to, data).with_context(|| format!("writing {}", to.display()))
+        });
+    }
+    while let Some(r) = writes.join_next().await {
+        r??;
     }
 
+    let (r, w) = (root.clone(), wanted.clone());
+    let stamps = busy(s, blocking(move || Ok(project::stamps(&r, &w)))).await?;
+    if run.background {
+        let id = task::start(&base, lock, run, wanted, stamps)?;
+        return frame::write(s, &Reply::Task { id }).await;
+    }
     println!("running for a paired PC: {}", run.line);
     let code = execute(s, &run.line, &root).await?;
     println!("  ended with code {code}");
 
-    let r = root.clone();
-    let after = busy(s, blocking(move || project::scan(&r))).await?;
+    send_back(s, &base, &wanted, stamps, &run.get, code).await
+}
+
+/// Sends the exit code and every file that differs from what was received.
+pub(crate) async fn send_back(
+    s: &mut TlsStream<TcpStream>,
+    base: &Path,
+    wanted: &Files,
+    stamps: Stamps,
+    get: &[String],
+    code: i32,
+) -> Result<()> {
+    let root = base.join("files");
+    let (r, w) = (root.clone(), wanted.clone());
+    let after = busy(s, blocking(move || project::scan_after(&r, &w, &stamps))).await?;
     let all: BTreeSet<&String> = wanted.keys().chain(after.keys()).collect();
-    fs::write(&known_file, serde_json::to_vec(&all)?)?;
+    fs::write(base.join("known.json"), serde_json::to_vec(&all)?)?;
     let mut back: Files = after.into_iter().filter(|(n, e)| wanted.get(n) != Some(e)).collect();
-    for g in &run.get {
+    for g in get {
         let (p, r) = (project::inside(&root, g)?, root.clone());
         back.extend(busy(s, blocking(move || collect(&r, &p))).await?);
     }
@@ -162,52 +206,85 @@ fn collect(root: &Path, path: &Path) -> Result<Files> {
     Ok(files)
 }
 
-async fn execute(s: &mut TlsStream<TcpStream>, line: &str, dir: &Path) -> Result<i32> {
-    let (mut reader, writer) = std::io::pipe()?;
-    let mut child = {
-        let mut c = shell(line, dir);
-        c.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
-        c.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
-        c.spawn().context("starting cmd.exe")?
-        // Dropping the command closes our copies of the pipe's writing end.
-    };
-    // Holds everything the command starts, so nothing outlives it.
-    let mut group = Some(Group::new()?);
-    if let (Some(g), Some(h)) = (&group, child.raw_handle()) {
-        // Fails only if the command has already ended.
-        let _ = g.add(h);
+/// A running command line with everything it starts.
+pub(crate) struct Running {
+    child: tokio::process::Child,
+    group: Option<Group>,
+    output: mpsc::Receiver<Vec<u8>>,
+}
+
+pub(crate) enum Event {
+    Output(Vec<u8>),
+    Ended(i32),
+}
+
+impl Running {
+    pub(crate) fn start(line: &str, dir: &Path) -> Result<Self> {
+        let (mut reader, writer) = std::io::pipe()?;
+        let child = {
+            let mut c = shell(line, dir);
+            c.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
+            c.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+            c.spawn().context("starting cmd.exe")?
+            // Dropping the command closes our copies of the pipe's writing end.
+        };
+        // Holds everything the command starts, so nothing outlives it.
+        let group = Group::new()?;
+        if let Some(h) = child.raw_handle() {
+            // Fails only if the command has already ended.
+            let _ = group.add(h);
+        }
+        let (tx, output) = mpsc::channel::<Vec<u8>>(16);
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 32 * 1024];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, group: Some(group), output })
     }
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
-    std::thread::spawn(move || {
-        let mut buf = vec![0; 32 * 1024];
-        while let Ok(n @ 1..) = reader.read(&mut buf) {
-            if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                break;
+
+    /// The next output or the end. This can be dropped and called again without losing anything.
+    pub(crate) async fn next(&mut self) -> Result<Event> {
+        loop {
+            tokio::select! {
+                biased;
+                out = self.output.recv() => return Ok(match out {
+                    Some(b) => Event::Output(b),
+                    None => Event::Ended(self.child.wait().await?.code().unwrap_or(1)),
+                }),
+                // Whatever the command left running would keep the output open.
+                r = self.child.wait(), if self.group.is_some() => {
+                    r?;
+                    self.group.take();
+                }
             }
         }
-    });
+    }
+}
+
+pub(crate) async fn send_output(s: &mut TlsStream<TcpStream>, b: &[u8]) -> Result<()> {
+    frame::write(s, &Reply::Output { bytes: b.len() as u64 }).await?;
+    s.write_all(b).await?;
+    s.flush().await?;
+    Ok(())
+}
+
+async fn execute(s: &mut TlsStream<TcpStream>, line: &str, dir: &Path) -> Result<i32> {
+    let mut running = Running::start(line, dir)?;
     let mut tick = interval(HEARTBEAT);
-    let mut code = None;
-    let mut open = true;
-    while open || code.is_none() {
+    loop {
         tokio::select! {
-            out = rx.recv(), if open => match out {
-                Some(b) => {
-                    frame::write(s, &Reply::Output { bytes: b.len() as u64 }).await?;
-                    s.write_all(&b).await?;
-                    s.flush().await?;
-                }
-                None => open = false,
+            e = running.next() => match e? {
+                Event::Output(b) => send_output(s, &b).await?,
+                Event::Ended(code) => return Ok(code),
             },
-            status = child.wait(), if code.is_none() => {
-                code = Some(status?.code().unwrap_or(1));
-                group.take();
-            }
             _ = tick.tick() => frame::write(s, &Reply::Running).await?,
             _ = s.read_u8() => bail!("the other PC left, the command was ended"),
         }
     }
-    Ok(code.unwrap_or(1))
 }
 
 /// Attached to errors that happened before the command could do anything.
@@ -222,6 +299,38 @@ impl std::fmt::Display for NotStarted {
 
 /// Client side. Returns the exit code of the command.
 pub async fn remote(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String]) -> Result<i32> {
+    remote_to(home, peer, root, line, get, &mut std::io::stdout()).await
+}
+
+pub(crate) async fn remote_to(
+    home: &Home,
+    peer: &Peer,
+    root: &Path,
+    line: &str,
+    get: &[String],
+    out: &mut (impl Write + Send),
+) -> Result<i32> {
+    let (mut s, sent) = send(home, peer, root, line, get, false).await?;
+    receive_back(&mut s, &sent, out).await
+}
+
+/// Starts the command and returns its task number without waiting for it.
+pub async fn background(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String]) -> Result<String> {
+    let (mut s, sent) = send(home, peer, root, line, get, true).await?;
+    let Reply::Task { id } = next(&mut s).await? else { bail!("unexpected reply") };
+    task::remember(home, &id, &sent)?;
+    Ok(id)
+}
+
+/// What we need to know when the result comes back.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Sent {
+    root: PathBuf,
+    files: Files,
+    get: Vec<String>,
+}
+
+async fn send(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String], background: bool) -> Result<(client::Stream, Sent)> {
     let root = std::path::absolute(root)?;
     let r = root.clone();
     let files = blocking(move || project::scan(&r)).await?;
@@ -237,6 +346,7 @@ pub async fn remote(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[St
         line: line.into(),
         files: files.len() as u32,
         get: get.clone(),
+        background,
     };
     let (mut s, _) = client::open(home, peer, OpenKind::Run(run)).await.context(NotStarted)?;
     for (name, e) in &files {
@@ -253,29 +363,59 @@ pub async fn remote(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[St
     }
     let total: u64 = need.iter().filter_map(|i| names.get(*i as usize)).map(|(_, e)| e.size).sum();
     eprintln!("usync: {} (sent {} of {} files, {:.1} MB)", peer.name, need.len(), files.len(), total as f64 / 1e6);
+    // Small files are read ahead, because opening one often takes longer than
+    // sending it.
+    let mut queue = Vec::with_capacity(need.len());
     for i in need {
         let (name, e) = names.get(i as usize).context("unexpected file number")?;
-        let mut f = File::open(root.join(name)).await?;
-        ensure!(f.metadata().await?.len() == e.size, "{name} was changed during the transfer, try again");
-        copy(&mut f, &mut s, e.size).await?;
+        queue.push((root.join(name), e.size));
     }
+    let (tx, mut ready) = mpsc::channel(256);
+    tokio::task::spawn_blocking(move || {
+        for (path, size) in queue {
+            let small = if size > SMALL { Ok(None) } else { fs::read(&path).map(Some) };
+            if tx.blocking_send((path, size, small)).is_err() {
+                return;
+            }
+        }
+    });
+    while let Some((path, size, small)) = ready.recv().await {
+        let changed = || format!("{} was changed during the transfer, try again", path.display());
+        match small.with_context(|| format!("reading {}", path.display()))? {
+            Some(data) => {
+                ensure!(data.len() as u64 == size, changed());
+                timeout(HEARTBEAT_LIMIT, s.write_all(&data)).await.context("the transfer stalled")??;
+            }
+            None => {
+                let mut f = File::open(&path).await?;
+                ensure!(f.metadata().await?.len() == size, changed());
+                copy(&mut f, &mut s, size).await?;
+            }
+        }
+    }
+    s.flush().await?;
+    drop(names);
+    Ok((s, Sent { root, files, get }))
+}
+
+pub(crate) async fn receive_back(s: &mut client::Stream, sent: &Sent, out: &mut (impl Write + Send)) -> Result<i32> {
+    let Sent { root, files, get } = sent;
     let mut code = None;
     let mut received = 0;
     loop {
-        match next(&mut s).await? {
+        match next(s).await? {
             Reply::Output { bytes } => {
                 ensure!(bytes <= 1 << 20, "too much output at once");
                 let mut buf = vec![0; bytes as usize];
                 timeout(HEARTBEAT_LIMIT, s.read_exact(&mut buf)).await.context("the other PC went silent")??;
-                let mut out = std::io::stdout().lock();
                 out.write_all(&buf)?;
                 out.flush()?;
             }
             Reply::Exit { code: c } => code = Some(c),
             Reply::File(f) => {
                 let asked = get.iter().any(|g| f.path == *g || f.path.starts_with(&format!("{g}/")));
-                let to = place(&root, &f, files.get(&f.path), asked)?;
-                receive(&mut s, &to, f.size).await?;
+                let to = place(root, &f, files.get(&f.path), asked)?;
+                receive(s, &to, f.size).await?;
                 received += 1;
             }
             Reply::Ok => break,
@@ -305,7 +445,7 @@ fn place(root: &Path, f: &FileInfo, sent: Option<&Entry>, asked: bool) -> Result
     Ok(to.with_file_name(name))
 }
 
-async fn next(s: &mut client::Stream) -> Result<Reply> {
+pub(crate) async fn next(s: &mut client::Stream) -> Result<Reply> {
     loop {
         let reply = timeout(HEARTBEAT_LIMIT, frame::read::<Reply>(s))
             .await

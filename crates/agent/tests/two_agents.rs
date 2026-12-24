@@ -130,7 +130,8 @@ mod jobs {
 mod commands {
     use super::*;
     use std::fs;
-    use usync_jobs::run;
+    use usync_core::protocol::TaskState;
+    use usync_jobs::{parts, run, task};
 
     async fn pair() -> (Node, Node, tempfile::TempDir) {
         let ((a, _), (b, _)) = (node("A").await, node("B").await);
@@ -186,5 +187,67 @@ mod commands {
         b.home.save_config(&usync_core::Config { commands: false, ..b.home.config().unwrap() }).unwrap();
         let e = run::remote(&a.home, &b.peer, d.path(), "echo x>x", &[]).await.unwrap_err();
         assert!(e.downcast_ref::<run::NotStarted>().is_some() && format!("{e:#}").contains("not allowed"), "{e:#}");
+    }
+
+    async fn state(a: &Node, b: &Node, id: &str) -> Option<TaskState> {
+        let (_, Reply::Tasks(t)) = client::open(&a.home, &b.peer, OpenKind::Tasks).await.unwrap() else { panic!() };
+        t.into_iter().find(|t| t.id == id).map(|t| t.state)
+    }
+
+    #[tokio::test]
+    async fn a_background_task_waits_for_its_owner() {
+        let (a, b, d) = pair().await;
+        let p = |n: &str| d.path().join(n);
+        fs::write(p("in.txt"), "one").unwrap();
+        let line = "echo hello & ping -n 3 127.0.0.1 >nul & echo two>in.txt & echo new>new.txt & exit 3";
+        let id = run::background(&a.home, &b.peer, d.path(), line, &[]).await.unwrap();
+        assert_eq!(state(&a, &b, &id).await, Some(TaskState::Running));
+        let busy = run::remote(&a.home, &b.peer, d.path(), "echo x", &[]).await.unwrap_err();
+        assert!(format!("{busy:#}").contains("still running"), "{busy:#}");
+        while state(&a, &b, &id).await == Some(TaskState::Running) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert_eq!(state(&a, &b, &id).await, Some(TaskState::Finished { code: 3 }));
+        // A new command must not mix with the waiting result.
+        let e = run::remote(&a.home, &b.peer, d.path(), "echo x", &[]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("usync result"), "{e:#}");
+        // Edited here after the start, so both versions are kept.
+        fs::write(p("in.txt"), "mine").unwrap();
+        assert_eq!(task::fetch(&a.home, &b.peer, &id).await.unwrap(), 3);
+        assert_eq!(fs::read_to_string(p("new.txt")).unwrap().trim(), "new");
+        assert_eq!(fs::read_to_string(p("in.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(p("in.txt.from-other-pc")).unwrap().trim(), "two");
+        assert_eq!(state(&a, &b, &id).await, None);
+        assert_eq!(run::remote(&a.home, &b.peer, d.path(), "exit 0", &[]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_background_task_can_be_cancelled_and_followed() {
+        let (a, b, d) = pair().await;
+        let id = run::background(&a.home, &b.peer, d.path(), "ping -n 60 127.0.0.1", &[]).await.unwrap();
+        let start = std::time::Instant::now();
+        task::drop_task(&a.home, &b.peer, &id).await.unwrap();
+        assert!(start.elapsed().as_secs() < 8);
+        assert_eq!(state(&a, &b, &id).await, None);
+        // Fetching at once follows the task to its end.
+        let id = run::background(&a.home, &b.peer, d.path(), "ping -n 3 127.0.0.1 >nul & echo x>y.txt", &[]).await.unwrap();
+        assert_eq!(task::fetch(&a.home, &b.peer, &id).await.unwrap(), 0);
+        assert!(d.path().join("y.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn parts_are_shared_and_survive_a_missing_pc() {
+        let (a, b, d) = pair().await;
+        let line = "echo {part}of{parts}>p{part}.txt & ping -n 2 127.0.0.1 >nul";
+        assert_eq!(parts::run(&a.home, Some(&b.peer), d.path(), line, 6, &[]).await.unwrap(), 0);
+        for i in 1..=6 {
+            assert_eq!(fs::read_to_string(d.path().join(format!("p{i}.txt"))).unwrap().trim(), format!("{i}of6"));
+        }
+        let fail = "if {part}==2 (exit 4) else (exit 0)";
+        assert_eq!(parts::run(&a.home, Some(&b.peer), d.path(), fail, 3, &[]).await.unwrap(), 1);
+        // Not allowed there any more, so everything runs here.
+        b.home.save_config(&usync_core::Config { commands: false, ..b.home.config().unwrap() }).unwrap();
+        assert_eq!(parts::run(&a.home, Some(&b.peer), d.path(), "echo x>q{part}.txt", 3, &[]).await.unwrap(), 0);
+        assert!(d.path().join("q3.txt").exists());
     }
 }

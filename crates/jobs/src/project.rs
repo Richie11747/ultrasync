@@ -12,7 +12,7 @@ const SKIP: [&str; 8] = [".git", "target", "node_modules", ".venv", "venv", "__p
 const MAX_BYTES: u64 = 2_000_000_000;
 const MAX_FILES: usize = 100_000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub size: u64,
     pub hash: String,
@@ -21,8 +21,27 @@ pub struct Entry {
 /// Relative path with forward slashes, and content.
 pub type Files = BTreeMap<String, Entry>;
 
+/// Time of the last change of each file, in nanoseconds since 1970.
+pub type Stamps = BTreeMap<String, u64>;
+
+fn stamp(m: &fs::Metadata) -> u64 {
+    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    t.map_or(0, |d| d.as_nanos() as u64)
+}
+
+pub fn stamps(root: &Path, files: &Files) -> Stamps {
+    let of = |n: &String| fs::metadata(root.join(n)).ok().map(|m| (n.clone(), stamp(&m)));
+    files.keys().filter_map(of).collect()
+}
+
 /// Lists all files except those in `.gitignore` and [`SKIP`].
 pub fn scan(root: &Path) -> Result<Files> {
+    scan_after(root, &Files::new(), &Stamps::new())
+}
+
+/// Like [`scan`], but trusts that files with the same size and time as before
+/// are unchanged. Reading new files is slow, because virus scanners check each.
+pub fn scan_after(root: &Path, before: &Files, stamps: &Stamps) -> Result<Files> {
     let walk = ignore::WalkBuilder::new(root)
         .hidden(false)
         .ignore(false)
@@ -39,8 +58,9 @@ pub fn scan(root: &Path) -> Result<Files> {
         if !e.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        total += e.metadata()?.len();
-        paths.push(e.into_path());
+        let m = e.metadata()?;
+        total += m.len();
+        paths.push((e.into_path(), m.len(), stamp(&m)));
         ensure!(
             total <= MAX_BYTES && paths.len() <= MAX_FILES,
             "{} has more than 2 GB or 100,000 files; start this in the project's folder, or list large files in .gitignore",
@@ -48,12 +68,17 @@ pub fn scan(root: &Path) -> Result<Files> {
         );
     }
     let mut files = Files::new();
-    for p in paths {
+    for (p, size, time) in paths {
         let Some(name) = p.strip_prefix(root)?.to_str().map(|s| s.replace('\\', "/")) else {
             eprintln!("skipping {}, its name is not valid text", p.display());
             continue;
         };
-        files.insert(name, entry(&p)?);
+        let same = before.get(&name).filter(|b| b.size == size && stamps.get(&name) == Some(&time));
+        let entry = match same {
+            Some(b) => b.clone(),
+            None => entry(&p)?,
+        };
+        files.insert(name, entry);
     }
     Ok(files)
 }

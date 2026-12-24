@@ -5,6 +5,11 @@ param([Parameter(Mandatory)][string]$Usync)
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path $Usync).Path
 Get-NetFirewallRule -DisplayName 'usync' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop
+# Windows adds blocking rules if someone once clicked Cancel in its own question,
+# and those win over the rules below.
+Get-NetFirewallApplicationFilter -Program $path -ErrorAction SilentlyContinue |
+  Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object Action -eq 'Block' |
+  Remove-NetFirewallRule -ErrorAction Stop
 New-NetFirewallRule -DisplayName 'usync' -Direction Inbound -Action Allow -Program $path `
   -Protocol TCP -LocalPort 47800, 47801 -RemoteAddress LocalSubnet -Profile Any -ErrorAction Stop | Out-Null
 New-NetFirewallRule -DisplayName 'usync' -Direction Inbound -Action Allow -Program $path `

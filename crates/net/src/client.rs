@@ -56,7 +56,7 @@ pub async fn open(home: &Home, peer: &Peer, kind: OpenKind) -> Result<(Stream, R
     let reply = timeout(limit, frame::read::<Reply>(&mut s))
         .await
         .context("the peer did not reply")?
-        .context("the peer closed the connection (is this device still paired there?)")?;
+        .context("the peer closed the connection (is this device still paired there, and is usync up to date on both?)")?;
     if let Reply::Error(e) = reply {
         bail!("{} refused: {e}", peer.name);
     }

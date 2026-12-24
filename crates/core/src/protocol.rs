@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
 pub const MAX_FRAME: u32 = 64 * 1024;
@@ -48,6 +48,31 @@ pub enum OpenKind {
     /// with raw bytes, one `Exit`, `File` with raw bytes for each change, and
     /// `Ok`. The server may send `Running` between any of its messages.
     Run(Run),
+    /// List the background tasks.
+    Tasks,
+    /// Follow a background task to its end, then receive its files as with
+    /// `Run`. After the last `Ok` the client confirms with one byte.
+    Result { task: String },
+    /// End a background task, or drop the result of a finished one.
+    Cancel { task: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskInfo {
+    pub id: String,
+    /// Shortened command line.
+    pub line: String,
+    pub state: TaskState,
+    /// Seconds since it was started.
+    pub age: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum TaskState {
+    Running,
+    Finished { code: i32 },
+    /// The agent or the PC was stopped while the task ran.
+    Interrupted,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +83,8 @@ pub struct Run {
     pub files: u32,
     /// Files or folders to send back even if they are ignored.
     pub get: Vec<String>,
+    /// Answer with `Task` once the files are there, and go on without the client.
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,6 +121,8 @@ pub enum Reply {
     Output { bytes: u64 },
     Exit { code: i32 },
     File(FileInfo),
+    Task { id: String },
+    Tasks(Vec<TaskInfo>),
     Error(String),
 }
 

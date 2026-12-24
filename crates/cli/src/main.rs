@@ -1,7 +1,9 @@
 mod doctor;
+mod lang;
 mod menu;
 mod serve;
 mod setup;
+mod update;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -13,11 +15,11 @@ use std::{
 };
 use tokio::net::TcpListener;
 use usync_core::{
-    protocol::{OpenKind, Reply},
+    protocol::{OpenKind, Reply, TaskInfo, TaskState},
     sysinfo::SystemInfo,
     Home, Peer,
 };
-use usync_jobs::{map, run, video};
+use usync_jobs::{map, parts, run, task, video};
 use usync_net::{client, discovery, pairing, probe};
 
 /// Joins two Windows PCs into one small cluster.
@@ -132,9 +134,27 @@ enum Command {
         /// Also bring back this ignored file or folder, e.g. target/release/app.exe
         #[arg(long)]
         get: Vec<String>,
+        /// Do not wait. The other PC goes on even if this one is turned off.
+        /// Fetch the result later with `usync result`.
+        #[arg(long, conflicts_with = "auto")]
+        background: bool,
+        /// Run the command this many times, shared between both PCs, with
+        /// {part} and {parts} replaced: --parts 6 -- npx jest --shard={part}/{parts}
+        #[arg(long, conflicts_with_all = ["auto", "background"], value_parser = clap::value_parser!(u32).range(1..=1000))]
+        parts: Option<u32>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// List the background tasks on the other PC.
+    Tasks,
+    /// Show the output of a background task, wait for its end and bring back
+    /// the files it changed. Ctrl+C stops only the waiting.
+    Result {
+        /// Task number. Default: the newest one.
+        task: Option<String>,
+    },
+    /// End a background task, or drop the result of a finished one.
+    Cancel { task: String },
     /// Let paired PCs run any command on this PC, or stop that.
     Commands {
         #[arg(value_parser = ["on", "off"])]
@@ -144,6 +164,8 @@ enum Command {
     Allow { program: String },
     /// Take that permission back.
     Disallow { program: String },
+    /// Install the newest version of usync from GitHub.
+    Update,
     /// Look for problems on this PC.
     Doctor,
     /// Allow incoming connections from the local subnet (as administrator).
@@ -218,7 +240,54 @@ async fn main() -> Result<()> {
             report(&s, start);
             Ok(())
         }
-        Command::Run { auto, dir, get, command } => {
+        Command::Run { dir, get, command, background: true, .. } => {
+            let peer = first_peer(&home)?;
+            let id = run::background(&home, &peer, &dir, &command_line(&command), &get).await?;
+            println!("Task {id} runs on {}. You can turn this PC off.", peer.name);
+            println!("Its result: usync result {id}");
+            Ok(())
+        }
+        Command::Run { dir, get, command, parts: Some(parts), .. } => {
+            let line = command_line(&command);
+            if !line.contains("{part}") {
+                bail!("the command needs {{part}}, otherwise every part would do the same");
+            }
+            let peer = home.peers()?.into_iter().next();
+            std::process::exit(parts::run(&home, peer.as_ref(), &dir, &line, parts, &get).await?)
+        }
+        Command::Update => update::run(),
+        Command::Tasks => {
+            let tasks = tasks(&home, &first_peer(&home)?).await?;
+            if tasks.is_empty() {
+                println!("No tasks.");
+            }
+            for t in tasks {
+                let state = match t.state {
+                    TaskState::Running => "running".into(),
+                    TaskState::Finished { code: 0 } => "finished".into(),
+                    TaskState::Finished { code } => format!("failed with code {code}"),
+                    TaskState::Interrupted => "interrupted".into(),
+                };
+                println!("{}  {state:<20}  started {:>9} ago  {}", t.id, duration(t.age), t.line);
+            }
+            Ok(())
+        }
+        Command::Result { task } => {
+            let peer = first_peer(&home)?;
+            let id = match task {
+                Some(id) => id,
+                None => tasks(&home, &peer).await?.into_iter().next().context("there are no tasks")?.id,
+            };
+            let code = task::fetch(&home, &peer, &id).await?;
+            eprintln!("usync: task {id} ended with code {code}");
+            std::process::exit(code)
+        }
+        Command::Cancel { task } => {
+            task::drop_task(&home, &first_peer(&home)?, &task).await?;
+            println!("Task {task} is gone.");
+            Ok(())
+        }
+        Command::Run { auto, dir, get, command, .. } => {
             let code = run_command(&home, auto, &dir, &get, &command_line(&command)).await?;
             std::process::exit(code)
         }
@@ -248,9 +317,29 @@ async fn main() -> Result<()> {
     }
 }
 
+fn first_peer(home: &Home) -> Result<Peer> {
+    Ok(peers(home)?.remove(0))
+}
+
+async fn tasks(home: &Home, peer: &Peer) -> Result<Vec<TaskInfo>> {
+    match client::open(home, peer, OpenKind::Tasks).await? {
+        (_, Reply::Tasks(t)) => Ok(t),
+        _ => bail!("unexpected reply"),
+    }
+}
+
+fn duration(s: u64) -> String {
+    match s {
+        0..=99 => format!("{s} s"),
+        100..=5999 => format!("{} min", s / 60),
+        6000..=172_799 => format!("{} h", s / 3600),
+        _ => format!("{} days", s / 86_400),
+    }
+}
+
 async fn run_command(home: &Home, auto: bool, dir: &Path, get: &[String], line: &str) -> Result<i32> {
     if !auto {
-        return run::remote(home, &peers(home)?[0], dir, line, get).await;
+        return run::remote(home, &first_peer(home)?, dir, line, get).await;
     }
     let Some(peer) = home.peers()?.into_iter().next() else { return run::local(dir, line).await };
     let here = tokio::task::spawn_blocking(SystemInfo::collect).await?;
@@ -371,7 +460,12 @@ async fn agent(home: Home) -> Result<()> {
     let _announcement = discovery::announce_agent(&config.name, fp, config.port)
         .inspect_err(|e| eprintln!("automatic discovery is off: {e:#}"));
     usync_core::job::stay_awake();
-    println!("{} is ready on port {}. Keep this window open.", config.name, config.port);
+    println!(
+        "{} ({}, port {})",
+        lang::t("Ready to help. Keep this window open.", "Pripravený pomáhať. Okno nechaj otvorené."),
+        config.name,
+        config.port
+    );
     tokio::select! {
         r = usync_agent::serve(home, listener) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
@@ -379,15 +473,15 @@ async fn agent(home: Home) -> Result<()> {
 }
 
 async fn confirm(code: String) -> Result<bool> {
-    println!("\n    Code: {code}\n");
-    print!("Does the other PC show the same code? [y/N] ");
+    println!("\n    {}: {code}\n", lang::t("Code", "Kód"));
+    print!("{}", lang::t("Does the other PC show the same code? [y/N] ", "Ukazuje druhý PC rovnaký kód? [a/N] "));
     std::io::stdout().flush()?;
     let line = tokio::task::spawn_blocking(|| {
         let mut l = String::new();
         std::io::stdin().read_line(&mut l).map(|_| l)
     })
     .await??;
-    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes" | "a" | "ano" | "áno"))
+    Ok(lang::is_yes(&line))
 }
 
 async fn pair_listen(home: &Home) -> Result<()> {
@@ -396,9 +490,9 @@ async fn pair_listen(home: &Home) -> Result<()> {
     let fp = home.identity()?.fingerprint();
     let _announcement = discovery::announce_pairing(&config.name, fp, config.pair_port)
         .inspect_err(|e| eprintln!("automatic discovery is off: {e:#}"));
-    println!("Waiting. Now run `usync pair` on the other PC.");
+    println!("{}", lang::t("Waiting. Now start pairing on the other PC (menu 3).", "Čakám. Teraz spusti párovanie na druhom PC (voľba 3)."));
     let peer = pairing::respond(home, listener, confirm).await?;
-    println!("Paired with {}.", peer.name);
+    println!("{} {}.", lang::t("Paired with", "Spárované s"), peer.name);
     Ok(())
 }
 
@@ -412,10 +506,13 @@ async fn pair_connect(home: &Home, addr: Option<String>) -> Result<()> {
                 .context("expected an IP address, for example 192.168.0.20")?]
         }
         None => {
-            println!("Looking for a PC that runs `usync pair --listen`...");
+            println!("{}", lang::t("Looking for a PC that waits for pairing (menu 2 there)...", "Hľadám PC, ktorý čaká na spárovanie (tam voľba 2)..."));
             let mut found = discovery::find_pairing(Duration::from_secs(5)).await?;
             match found.len() {
-                0 => bail!("none found; try `usync pair <ip address>`"),
+                0 => bail!(lang::t(
+                    "none found; is the other PC waiting (menu 2)? Otherwise give its IP address: usync pair <ip>",
+                    "nič sa nenašlo; čaká druhý PC (voľba 2)? Ak áno, zadaj jeho IP adresu: usync pair <ip>",
+                )),
                 1 => found.remove(0).addrs,
                 _ => {
                     let list: Vec<_> = found.iter().map(|f| format!("  {} {:?}", f.name, f.addrs)).collect();
@@ -435,7 +532,7 @@ async fn pair_connect(home: &Home, addr: Option<String>) -> Result<()> {
         }
     }
     let peer = pairing::initiate(home, chosen, confirm).await?;
-    println!("Paired with {}.", peer.name);
+    println!("{} {}.", lang::t("Paired with", "Spárované s"), peer.name);
     Ok(())
 }
 

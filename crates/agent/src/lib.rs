@@ -68,7 +68,7 @@ async fn handle(home: Home, workers: Workers, acceptor: TlsAcceptor, tcp: TcpStr
 async fn dispatch(home: &Home, workers: &Workers, s: &mut TlsStream<TcpStream>, open: Open) -> Result<()> {
     ensure!(
         open.version == PROTOCOL_VERSION,
-        "protocol {} here, {} there; install the same version on both",
+        "protocol {} here, {} there; run `usync update` on both PCs",
         PROTOCOL_VERSION,
         open.version
     );
@@ -99,6 +99,12 @@ async fn dispatch(home: &Home, workers: &Workers, s: &mut TlsStream<TcpStream>, 
             probe::send(s, bytes).await?;
         }
         OpenKind::Run(run) => usync_jobs::run::serve(home, s, run).await?,
+        OpenKind::Tasks => frame::write(s, &Reply::Tasks(usync_jobs::task::list(home)?)).await?,
+        OpenKind::Result { task } => usync_jobs::task::result(home, s, &task).await?,
+        OpenKind::Cancel { task } => {
+            usync_jobs::task::cancel(home, &task).await?;
+            frame::write(s, &Reply::Ok).await?;
+        }
         OpenKind::Job(job) => usync_jobs::remote::serve(home, s, job).await?,
         OpenKind::Worker { engine } => worker(home, workers, s, &engine).await?,
         OpenKind::Tunnel { worker } => {
