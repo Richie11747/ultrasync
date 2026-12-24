@@ -2,6 +2,7 @@ use anyhow::{ensure, Result};
 use std::{io::Error, mem::size_of, ptr::null};
 use windows_sys::Win32::System::{
     JobObjects::*,
+    Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED},
     Threading::GetCurrentProcess,
 };
 
@@ -26,4 +27,19 @@ pub fn end_children_with_us() -> Result<()> {
         ensure!(ok != 0, "joining the job object: {}", Error::last_os_error());
     }
     Ok(())
+}
+
+/// Keeps the PC from going to sleep by itself while this process runs. The
+/// screen may still turn off.
+pub fn stay_awake() {
+    // The request belongs to a thread, so it needs one that never ends.
+    std::thread::spawn(|| {
+        // SAFETY: a plain Win32 call without pointers.
+        if unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } == 0 {
+            eprintln!("cannot keep this PC awake");
+        }
+        loop {
+            std::thread::park();
+        }
+    });
 }

@@ -21,6 +21,20 @@ async fn tool(name: &str, args: &[&OsStr]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Converts whole videos, each on the graphics chip of the PC that takes it.
+/// Returns `None` if a single video is better converted in pieces.
+pub async fn fast(home: &Home, peers: &[Peer], tasks: &[map::Task]) -> Result<Option<map::Summary>> {
+    let hardware = program::hardware_encoder(&program::find("ffmpeg")?).await;
+    println!("Encoder here: {}", hardware.unwrap_or("none in the graphics chip, using the processor"));
+    let peers = match (tasks.len(), hardware) {
+        (1, None) => return Ok(None),
+        // Sending it to the other PC as well would only cost time.
+        (1, Some(_)) => &[],
+        _ => peers,
+    };
+    map::run(home, peers, "ffmpeg", &[program::FAST_H264.into()], tasks).await.map(Some)
+}
+
 async fn frames(video: &Path) -> Result<u64> {
     let s = "-v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0";
     let mut args: Vec<&OsStr> = s.split(' ').map(OsStr::new).collect();
@@ -51,7 +65,7 @@ pub async fn convert(home: &Home, peers: &[Peer], input: &Path, output: &Path, o
     pieces.sort();
 
     let converted = d.join("out");
-    let tasks = map::tasks(&pieces, &converted, "mkv")?;
+    let tasks = map::tasks(&pieces, &converted, "", "mkv")?;
     println!("Converting {} pieces...", tasks.len());
     let encode = format!(
         "-v error -i {{in}} -map 0:v:0 -fps_mode passthrough -c:v {} -crf {} -preset {} {{out}}",

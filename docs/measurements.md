@@ -30,7 +30,7 @@ One PC without any split reached 6.2 in the first run.
 
 ## Converting a video on two simulated PCs
 
-usync 0.2.0, 1080p, x264 medium, CRF 20. Both agents ran on one PC, each limited
+usync 0.2.0 (now `--quality`), 1080p, x264 medium, CRF 20. Both agents ran on one PC, each limited
 to its own processor cores. The network was loopback, so **a real network is not
 included**.
 
@@ -47,7 +47,8 @@ both agents shared; two real PCs do not share it. That is not proven.
   present, timing within 1 ms.
 - The second agent was ended during the work: all pieces were still finished.
 - **This PC's hardware encoder (`h264_qsv`) alone needed 25 s** where x264 on 8
-  threads needed 130 s, with SSIM 0.9873 and a 7 % smaller file.
+  threads needed 130 s, with SSIM 0.9873 and a 7 % smaller file. With decoding on
+  the graphics chip too, as `usync video` does it: 17 to 22 s.
 
 ## Still open
 

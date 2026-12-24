@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
 pub const MAX_FRAME: u32 = 64 * 1024;
@@ -48,7 +48,8 @@ pub enum OpenKind {
 pub struct Job {
     /// Name of a program the other PC has allowed.
     pub program: String,
-    /// `{in}` and `{out}` stand for the files.
+    /// `{in}` and `{out}` stand for the files. The single argument
+    /// `{fast-h264}` lets the PC choose its fastest way to convert a video.
     pub args: Vec<String>,
     pub input_bytes: u64,
     pub input_ext: String,

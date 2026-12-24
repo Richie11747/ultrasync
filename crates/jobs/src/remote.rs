@@ -44,6 +44,8 @@ pub async fn serve(home: &Home, s: &mut TlsStream<TcpStream>, job: Job) -> Resul
     let program = config.programs.get(&job.program).with_context(|| {
         format!("{0} is not allowed there; run `usync allow {0}` on {1}", job.program, config.name)
     })?;
+    // An update may have moved the program since it was allowed.
+    let program = &if program.exists() { program.clone() } else { program::find(&job.program)? };
     check_extension(&job.input_ext)?;
     check_extension(&job.output_ext)?;
     let work = home.path().join("jobs");

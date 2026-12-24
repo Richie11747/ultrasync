@@ -24,14 +24,27 @@ pub fn find(program: &str) -> Result<PathBuf> {
     let file = if program.to_lowercase().ends_with(".exe") { program.to_string() } else { format!("{program}.exe") };
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|d| d.is_absolute())
+        .chain(winget_ffmpeg())
         .map(|d| d.join(&file))
         .find(|p| is_exe(p))
         .with_context(|| match program {
             "ffmpeg" | "ffprobe" => {
-                "ffmpeg is not installed on this PC. Run `winget install Gyan.FFmpeg`, then start usync again".to_string()
+                "ffmpeg is not installed on this PC. Choose 1 in the menu, or run `winget install Gyan.FFmpeg`".to_string()
             }
             _ => format!("{program} was not found on this PC"),
         })
+}
+
+/// A fresh installation is not yet in the `PATH` of running programs.
+fn winget_ffmpeg() -> Vec<PathBuf> {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return vec![] };
+    let subdirs = |d: &Path| -> Vec<PathBuf> { fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect() };
+    subdirs(&Path::new(&local).join("Microsoft/WinGet/Packages"))
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("Gyan.FFmpeg_")))
+        .flat_map(|p| subdirs(p))
+        .map(|p| p.join("bin"))
+        .collect()
 }
 
 fn is_exe(p: &Path) -> bool {
@@ -50,9 +63,73 @@ pub fn allow(home: &Home, program: &str) -> Result<(String, PathBuf)> {
     Ok((name, path))
 }
 
+/// Asks the PC to use its fastest way to convert a video to H.264.
+pub const FAST_H264: &str = "{fast-h264}";
+
+/// The graphics chip's H.264 encoder, if ffmpeg can really use one here.
+pub async fn hardware_encoder(ffmpeg: &Path) -> Option<&'static str> {
+    static FOUND: tokio::sync::OnceCell<Option<&'static str>> = tokio::sync::OnceCell::const_new();
+    *FOUND
+        .get_or_init(|| async {
+            for e in ["h264_nvenc", "h264_qsv", "h264_amf"] {
+                let test = format!("-v error -f lavfi -i color=size=640x360:rate=30 -frames:v 10 -pix_fmt nv12 -c:v {e} -f null -");
+                let status = Command::new(ffmpeg)
+                    .args(test.split(' '))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .status();
+                let limit = std::time::Duration::from_secs(20);
+                if matches!(tokio::time::timeout(limit, status).await, Ok(Ok(s)) if s.success()) {
+                    return Some(e);
+                }
+            }
+            None
+        })
+        .await
+}
+
+/// Ways to convert, fastest first. The later ones accept more kinds of video.
+fn fast_h264(encoder: Option<&str>) -> Vec<Vec<String>> {
+    let ffmpeg = |before: &str, video: &str| -> Vec<String> {
+        format!("-v error -y {before} -i {{in}} -map 0:v:0 -map 0:a? {video} -c:a aac -b:a 192k {{out}}")
+            .split_whitespace()
+            .map(Into::into)
+            .collect()
+    };
+    let mut ways = vec![];
+    match encoder {
+        Some("h264_qsv") => {
+            let video = "-c:v h264_qsv -global_quality 22";
+            ways.push(ffmpeg("-hwaccel qsv -hwaccel_output_format qsv", video));
+            ways.push(ffmpeg("", &format!("-pix_fmt nv12 {video}")));
+        }
+        Some("h264_nvenc") => ways.push(ffmpeg("-hwaccel auto", "-pix_fmt nv12 -c:v h264_nvenc -rc vbr -cq 23 -b:v 0")),
+        Some("h264_amf") => ways.push(ffmpeg("-hwaccel auto", "-pix_fmt nv12 -c:v h264_amf -rc cqp -qp_i 22 -qp_p 22")),
+        _ => {}
+    }
+    ways.push(ffmpeg("", "-pix_fmt yuv420p -c:v libx264 -preset veryfast -crf 20"));
+    ways
+}
+
 /// Runs a program with `{in}` and `{out}` in its arguments replaced. Dropping
 /// the future ends the program. The error text is the end of its output.
 pub async fn run(program: &Path, args: &[String], input: &Path, output: &Path, log: &Path) -> Result<()> {
+    if args != [FAST_H264] {
+        return run_once(program, args, input, output, log).await;
+    }
+    let mut result = Ok(());
+    for way in fast_h264(hardware_encoder(program).await) {
+        result = run_once(program, &way, input, output, log).await;
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+async fn run_once(program: &Path, args: &[String], input: &Path, output: &Path, log: &Path) -> Result<()> {
     let out = File::create(log)?;
     let args = args.iter().map(|a| {
         a.replace("{in}", &input.to_string_lossy()).replace("{out}", &output.to_string_lossy())

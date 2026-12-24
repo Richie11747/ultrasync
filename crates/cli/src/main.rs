@@ -1,6 +1,7 @@
 mod doctor;
 mod menu;
 mod serve;
+mod setup;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -59,20 +60,37 @@ enum Command {
         #[arg(long, default_value_t = 8080)]
         port: u16,
     },
-    /// Convert one video on both PCs. Needs ffmpeg on both.
+    /// Prepare this PC: firewall, needed programs, start with Windows.
+    Setup,
+    /// Start `usync agent` with Windows, or stop doing so.
+    Autostart {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Convert videos to MP4 on both PCs.
+    ///
+    /// Uses the graphics chip of each PC, one whole video at a time. With
+    /// --quality, each video is cut into pieces for the processors of both PCs.
     Video {
-        input: PathBuf,
-        /// Default: the input's name with "-converted.mp4".
-        output: Option<PathBuf>,
-        /// libx264, libx265 or another ffmpeg encoder with -crf and -preset.
+        /// Video files or folders; * and ? work in the file name.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Folder for the results. Default: next to the first video.
+        #[arg(long)]
+        to: Option<PathBuf>,
+        /// Slower, with slightly better quality.
+        #[arg(long)]
+        quality: bool,
+        /// With --quality: libx264, libx265 or another ffmpeg encoder with -crf and -preset.
         #[arg(long, default_value = "libx264")]
         codec: String,
-        /// Quality, lower is better.
+        /// With --quality: lower is better.
         #[arg(long, default_value_t = 20)]
         crf: u32,
+        /// With --quality: a slower preset makes smaller files.
         #[arg(long, default_value = "medium")]
         preset: String,
-        /// Seconds per piece.
+        /// With --quality: seconds per piece.
         #[arg(long, default_value_t = 10)]
         piece: u32,
         /// Use only this PC, for comparison.
@@ -137,21 +155,41 @@ async fn main() -> Result<()> {
         }
         Command::Plan(o) => serve::explain(&home, o).await,
         Command::Serve { options, port } => serve::run(&home, options, port).await,
-        Command::Video { input, output, codec, crf, preset, piece, alone } => {
-            let output = output.unwrap_or_else(|| {
-                let mut name = input.file_stem().unwrap_or_default().to_os_string();
-                name.push("-converted.mp4");
-                input.with_file_name(name)
-            });
-            let o = video::Options { codec, crf, preset, piece };
+        Command::Setup => setup::run(&home),
+        Command::Autostart { state } => setup::autostart(state == "on"),
+        Command::Video { inputs, to, quality, codec, crf, preset, piece, alone } => {
+            let inputs = expand(videos(inputs)?)?;
+            let first = std::path::absolute(&inputs[0])?;
+            let to = to.unwrap_or_else(|| first.parent().unwrap_or(&first).into());
+            let tasks = map::tasks(&inputs, &to, "-converted", "mp4")?;
+            if tasks.is_empty() {
+                return Ok(());
+            }
+            let peers = if alone { vec![] } else { home.peers()? };
             let start = Instant::now();
-            let s = video::convert(&home, &helpers(&home, alone)?, &input, &output, &o).await?;
-            println!("Saved {}", output.display());
+            let done = if quality { None } else { video::fast(&home, &peers, &tasks).await? };
+            let s = match done {
+                Some(s) => s,
+                None => {
+                    // Without --quality we get here when there is no hardware encoder.
+                    let preset = if quality { preset } else { "veryfast".into() };
+                    let o = video::Options { codec, crf, preset, piece };
+                    let mut sum = map::Summary::default();
+                    for t in &tasks {
+                        println!("{}", t.input.display());
+                        let s = video::convert(&home, &peers, &t.input, &t.output, &o).await?;
+                        sum.local += s.local;
+                        sum.remote += s.remote;
+                    }
+                    sum
+                }
+            };
+            println!("Saved in {}", to.display());
             report(&s, start);
             Ok(())
         }
         Command::Map { inputs, to, ext, alone, command } => {
-            let tasks = map::tasks(&expand(inputs)?, &to, &ext)?;
+            let tasks = map::tasks(&expand(inputs)?, &to, "", &ext)?;
             let start = Instant::now();
             let s = map::run(&home, &helpers(&home, alone)?, &command[0], &command[1..], &tasks).await?;
             report(&s, start);
@@ -182,6 +220,33 @@ fn helpers(home: &Home, alone: bool) -> Result<Vec<Peer>> {
 
 fn report(s: &map::Summary, start: Instant) {
     println!("{:.0} s in total. This PC did {}, the other PC {}.", start.elapsed().as_secs_f64(), s.local, s.remote);
+}
+
+/// Replaces folders by the videos in them.
+fn videos(inputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    const TYPES: [&str; 12] = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "mpg", "mpeg", "ts", "mts", "flv"];
+    let mut files = vec![];
+    for p in inputs {
+        if !p.is_dir() {
+            files.push(p);
+            continue;
+        }
+        let mut found = vec![];
+        for e in std::fs::read_dir(&p).with_context(|| format!("reading {}", p.display()))? {
+            let f = e?.path();
+            let ours = f.file_stem().is_some_and(|s| s.to_string_lossy().ends_with("-converted"));
+            let video = f.extension().is_some_and(|x| TYPES.iter().any(|t| x.eq_ignore_ascii_case(t)));
+            if f.is_file() && video && !ours {
+                found.push(f);
+            }
+        }
+        if found.is_empty() {
+            bail!("no videos in {}", p.display());
+        }
+        found.sort();
+        files.extend(found);
+    }
+    Ok(files)
 }
 
 /// Windows shells leave * and ? to the program.
@@ -227,7 +292,8 @@ async fn agent(home: Home) -> Result<()> {
     let fp = home.identity()?.fingerprint();
     let _announcement = discovery::announce_agent(&config.name, fp, config.port)
         .inspect_err(|e| eprintln!("automatic discovery is off: {e:#}"));
-    println!("{} is ready on port {}", config.name, config.port);
+    usync_ai::job::stay_awake();
+    println!("{} is ready on port {}. Keep this window open.", config.name, config.port);
     tokio::select! {
         r = usync_agent::serve(home, listener) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),

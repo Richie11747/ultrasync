@@ -81,7 +81,7 @@ mod jobs {
         for (i, f) in files.iter().enumerate() {
             std::fs::write(f, vec![i as u8; 300_000]).unwrap();
         }
-        map::tasks(&files, &dir.join("out"), "bin").unwrap()
+        map::tasks(&files, &dir.join("out"), "", "bin").unwrap()
     }
 
     fn check(tasks: &[map::Task]) {

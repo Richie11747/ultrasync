@@ -51,21 +51,22 @@ Then keep `usync agent` running on both PCs, and on either one:
 
 ### Work on both PCs
 
-The PC that helps must allow each program once. Both need the program installed,
-for example with `winget install Gyan.FFmpeg`.
+The PC that helps must allow each program once (`usync allow <program>`; `setup`
+does it for ffmpeg). Both PCs need the program installed.
 
-    usync allow ffmpeg       # on the PC that helps
+    usync setup              # once per PC: firewall, ffmpeg, start with Windows
 
-    usync video film.mp4     # on the other one
+    usync video D:\videos    # a file or a folder; graphics chips of both PCs
+    usync video film.mp4 --quality       # in pieces on both processors
     usync map --to small --ext jpg photos\*.png -- ffmpeg -i {in} -vf scale=1920:-1 {out}
 
 Each PC takes the next piece when it is free, so a slow PC helps too. If it
 disappears, the work finishes without it. This suits heavy work on small files;
 over a slow network, light work is faster on one PC (compare with `--alone`).
 
-If your PC has a hardware video encoder, `ffmpeg -c:v h264_qsv` (Intel),
-`h264_nvenc` (NVIDIA) or `h264_amf` (AMD) on that PC alone can be faster still,
-usually with larger files at the same quality.
+By default `usync video` uses the hardware encoder of each PC (Intel, NVIDIA or
+AMD; only Intel is tested so far). A single video then stays on one PC, because
+that is faster than splitting it between two processors.
 
 ### AI models
 

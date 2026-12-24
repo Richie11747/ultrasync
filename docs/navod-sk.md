@@ -19,12 +19,14 @@ Wi-Fi na skúšku stačí, ale nie sieť pre hostí: tá zariadenia od seba odde
 1. Vytvor priečinok `C:\usync`.
 2. Stiahni doň `usync.exe` z
    [Releases](https://github.com/Richie11747/ultrasync/releases). Potom ho už
-   nepresúvaj, povolenie vo firewalle platí pre toto miesto.
-3. Nainštaluj [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe).
-4. Otvor `usync.exe` dvojklikom. Program nie je podpísaný, preto môže Windows
-   varovať: *Ďalšie informácie* → *Napriek tomu spustiť*.
-5. Zvoľ **1** a potvrď správcovské okno. Má sa zobraziť `Allowed.`
-6. Zvoľ **5**. Riadky s `!` hovoria, čo treba opraviť.
+   nepresúvaj, nastavenie platí pre toto miesto.
+3. Otvor ho dvojklikom. Program nie je podpísaný, preto môže Windows varovať:
+   *Ďalšie informácie* → *Napriek tomu spustiť*.
+4. Zvoľ **1**. Program sa postupne spýta na všetko potrebné: firewall, doplnky a
+   či má tento PC pomáhať druhému. **Na PC 2 odpovedz `y`, na PC 1 `n`.**
+
+PC 2 sa potom bude hlásiť sám po každom prihlásení do Windowsu a sám sa neuspí.
+Vypneš to voľbou **10**.
 
 ## 4. Spáruj PC (iba raz)
 
@@ -33,11 +35,11 @@ Wi-Fi na skúšku stačí, ale nie sieť pre hostí: tá zariadenia od seba odde
 3. Na oboch sa ukáže 6-miestny kód. Ak je rovnaký, na oboch napíš `y`. Ak nie je,
    napíš `n`.
 
+PC 2 začne hneď pomáhať. Okno na ňom nechaj otvorené, môžeš ho minimalizovať.
+
 ## 5. Over spojenie
 
-1. Na PC 2 zvoľ **4** a okno nechaj otvorené. Toto rob pri každom použití.
-   PC 2 sa nesmie uspať.
-2. Na PC 1 zvoľ **6**. Uvidíš druhý PC, jeho pamäť a rýchlosť spojenia.
+Na PC 1 zvoľ **6**. Uvidíš druhý PC, jeho pamäť a rýchlosť spojenia.
 
 ## 6. Vyskúšaj AI na oboch PC
 
@@ -55,21 +57,16 @@ funguje. Pri skutočnom použití nechaj počet vrstiev prázdny a program rozho
 Spojenie dvoch PC pridáva **pamäť, nie rýchlosť**. Oplatí sa pri modeli, ktorý sa
 na jeden PC nezmestí.
 
-## 7. Premena videa na oboch PC
+## 7. Premena videí
 
-Tu druhý PC naozaj skráti čas.
+Na PC 1 zvoľ **9** a pretiahni do okna video alebo celý priečinok.
 
-1. Na oboch PC otvor PowerShell a spusti `winget install Gyan.FFmpeg`. Potom
-   `usync.exe` zavri a znova otvor.
-2. Na PC 2 zvoľ **10** (iba raz). Tým dovolíš PC 1 spúšťať na ňom ffmpeg.
-3. Na PC 2 zvoľ **4** a okno nechaj otvorené.
-4. Na PC 1 zvoľ **9** a pretiahni video do okna. Výsledok sa uloží vedľa
-   pôvodného videa s koncovkou `-converted.mp4`.
+- **Najrýchlejšie (Enter):** každý PC premieňa celé videá na svojom grafickom
+  čipe. Jedno video urobí PC 1 sám, viac videí si PC rozdelia.
+- **Lepšia kvalita (`n`):** video sa rozreže a kúsky počítajú procesory oboch PC.
+  Trvá to dlhšie.
 
-Na konci uvidíš, koľko kusov urobil ktorý PC. Pre porovnanie s jedným PC spusti
-v PowerShelli:
-
-    C:\usync\usync.exe video film.mp4 jeden-pc.mp4 --alone
+Výsledky majú koncovku `-converted.mp4`. Hotové videá sa pri opakovaní preskočia.
 
 Rovnako sa dá rozdeliť práca s mnohými súbormi, napríklad zmenšenie fotiek:
 
@@ -83,7 +80,7 @@ Rovnako sa dá rozdeliť práca s mnohými súbormi, napríklad zmenšenie fotie
 | Stále sa nespoja | Na oboch zopakuj voľbu **1**. Skontroluj, že sú v tej istej sieti a že cudzí antivírus program neblokuje. |
 | Druhý PC je `offline` | Na PC 2 musí bežať voľba **4** a PC nesmie spať. |
 | Sieť má iba 100 Mbit/s | Vymeň kábel alebo skús iný port. |
-| `ffmpeg is not allowed there` | Na PC 2 zvoľ **10**. |
+| `ffmpeg is not allowed there` | Na PC 2 zopakuj voľbu **1** a na poslednú otázku odpovedz `y`. |
 | Verzie nesedia (`protocol`) | Na oboch PC musí byť rovnaká verzia programu. |
-| Chýba Visual C++ runtime | Bod 3.3. |
+| Chýba Visual C++ runtime | Zopakuj voľbu **1** alebo ho nainštaluj [ručne](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
 | `not enough memory` | Zavri programy alebo zvoľ menší model. |

@@ -219,14 +219,15 @@ impl Run<'_> {
     }
 }
 
-/// Pairs each input with a file of the same name in `dir`. Existing outputs are
+/// Pairs each input with a file in `dir` named after it. Existing outputs are
 /// skipped, so an interrupted run can be repeated.
-pub fn tasks(inputs: &[PathBuf], dir: &std::path::Path, ext: &str) -> Result<Vec<Task>> {
+pub fn tasks(inputs: &[PathBuf], dir: &std::path::Path, suffix: &str, ext: &str) -> Result<Vec<Task>> {
     std::fs::create_dir_all(dir)?;
     let mut tasks: Vec<Task> = vec![];
     for input in inputs {
         ensure!(input.is_file(), "{} is not a file", input.display());
         let mut name = input.file_stem().unwrap_or_default().to_os_string();
+        name.push(suffix);
         name.push(".");
         name.push(ext.trim_start_matches('.'));
         let output = std::path::absolute(dir.join(name))?;
