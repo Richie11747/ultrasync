@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/net", "crates/planner", "crates/ai", "crates/agent", "crates/cli"]
+members = ["crates/core", "crates/net", "crates/planner", "crates/ai", "crates/jobs", "crates/agent", "crates/cli"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -12,6 +12,7 @@ usync-core = { path = "crates/core" }
 usync-net = { path = "crates/net" }
 usync-agent = { path = "crates/agent" }
 usync-planner = { path = "crates/planner" }
+usync-jobs = { path = "crates/jobs" }
 usync-ai = { path = "crates/ai" }
 anyhow = "1"
 blake3 = "1"
@@ -25,6 +26,6 @@ serde_json = "1"
 sha2 = "0.10"
 sysinfo = { version = "0.36", default-features = false, features = ["system"] }
 tempfile = "3"
-tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "io-util", "io-std", "time", "sync", "process", "signal"] }
+tokio = { version = "1", features = ["fs", "net", "rt-multi-thread", "macros", "io-util", "io-std", "time", "sync", "process", "signal"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

@@ -1,0 +1,13 @@
+[package]
+name = "usync-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+usync-core.workspace = true
+usync-net.workspace = true
+anyhow.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true

@@ -24,6 +24,9 @@ const MENU: &str = "
     7  Download an AI model
     8  Run an AI model
 
+    9  Convert a video on both PCs
+   10  Let the other PC use ffmpeg on this PC   (once, needed for 9)
+
     0  Exit
 ";
 
@@ -53,6 +56,11 @@ pub async fn run(home: &Path) -> Result<()> {
                 let layers = ask("Layers on the other PC (Enter to decide automatically): ")?.unwrap_or_default();
                 usync(home, if layers.is_empty() { vec!["serve", &model] } else { vec!["serve", &model, "--peer-layers", &layers] }.as_slice())
             }
+            "9" => {
+                let video = ask("Video file (drag it into this window): ")?.unwrap_or_default();
+                usync(home, &["video", &video])
+            }
+            "10" => usync(home, &["allow", "ffmpeg"]),
             "0" => return Ok(()),
             _ => continue,
         };

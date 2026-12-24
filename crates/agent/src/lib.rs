@@ -98,6 +98,7 @@ async fn dispatch(home: &Home, workers: &Workers, s: &mut TlsStream<TcpStream>, 
             frame::write(s, &Reply::Ok).await?;
             probe::send(s, bytes).await?;
         }
+        OpenKind::Job(job) => usync_jobs::remote::serve(home, s, job).await?,
         OpenKind::Worker { engine } => worker(home, workers, s, &engine).await?,
         OpenKind::Tunnel { worker } => {
             let port = *workers.lock().unwrap().get(&worker).context("that worker is not running")?;

@@ -55,6 +55,26 @@ funguje. Pri skutočnom použití nechaj počet vrstiev prázdny a program rozho
 Spojenie dvoch PC pridáva **pamäť, nie rýchlosť**. Oplatí sa pri modeli, ktorý sa
 na jeden PC nezmestí.
 
+## 7. Premena videa na oboch PC
+
+Tu druhý PC naozaj skráti čas.
+
+1. Na oboch PC otvor PowerShell a spusti `winget install Gyan.FFmpeg`. Potom
+   `usync.exe` zavri a znova otvor.
+2. Na PC 2 zvoľ **10** (iba raz). Tým dovolíš PC 1 spúšťať na ňom ffmpeg.
+3. Na PC 2 zvoľ **4** a okno nechaj otvorené.
+4. Na PC 1 zvoľ **9** a pretiahni video do okna. Výsledok sa uloží vedľa
+   pôvodného videa s koncovkou `-converted.mp4`.
+
+Na konci uvidíš, koľko kusov urobil ktorý PC. Pre porovnanie s jedným PC spusti
+v PowerShelli:
+
+    C:\usync\usync.exe video film.mp4 jeden-pc.mp4 --alone
+
+Rovnako sa dá rozdeliť práca s mnohými súbormi, napríklad zmenšenie fotiek:
+
+    C:\usync\usync.exe map --to male --ext jpg fotky\*.png -- ffmpeg -i {in} -vf scale=1920:-1 {out}
+
 ## Keď niečo nejde
 
 | Problém | Riešenie |
@@ -63,5 +83,7 @@ na jeden PC nezmestí.
 | Stále sa nespoja | Na oboch zopakuj voľbu **1**. Skontroluj, že sú v tej istej sieti a že cudzí antivírus program neblokuje. |
 | Druhý PC je `offline` | Na PC 2 musí bežať voľba **4** a PC nesmie spať. |
 | Sieť má iba 100 Mbit/s | Vymeň kábel alebo skús iný port. |
+| `ffmpeg is not allowed there` | Na PC 2 zvoľ **10**. |
+| Verzie nesedia (`protocol`) | Na oboch PC musí byť rovnaká verzia programu. |
 | Chýba Visual C++ runtime | Bod 3.3. |
 | `not enough memory` | Zavri programy alebo zvoľ menší model. |

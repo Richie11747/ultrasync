@@ -800,7 +800,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "usync-agent"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -809,12 +809,13 @@ dependencies = [
  "tokio-rustls",
  "usync-ai",
  "usync-core",
+ "usync-jobs",
  "usync-net",
 ]
 
 [[package]]
 name = "usync-ai"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -829,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "usync-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -839,13 +840,14 @@ dependencies = [
  "usync-agent",
  "usync-ai",
  "usync-core",
+ "usync-jobs",
  "usync-net",
  "usync-planner",
 ]
 
 [[package]]
 name = "usync-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -857,8 +859,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "usync-jobs"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "usync-core",
+ "usync-net",
+]
+
+[[package]]
 name = "usync-net"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -875,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "usync-planner"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "utf8parse"

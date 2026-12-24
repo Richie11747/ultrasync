@@ -28,6 +28,27 @@ The target is at most 10 %. The result is **inconclusive** because the noise is
 as large as the effect. Raised priority showed no benefit and was removed.
 One PC without any split reached 6.2 in the first run.
 
+## Converting a video on two simulated PCs
+
+usync 0.2.0, 1080p, x264 medium, CRF 20. Both agents ran on one PC, each limited
+to its own processor cores. The network was loopback, so **a real network is not
+included**.
+
+| First "PC" | Second "PC" | Alone | Both |
+|---|---|---|---|
+| 2 slow cores | 2 slow cores | 182, 181 s | 97, 97 s |
+| 3 slow cores | 1 slow core | 132, 132 s | 99, 109 s |
+| 4 fast threads + 4 slow cores | 4 slow cores | 125, 141 s | 138, 129 s |
+
+The last row shows no gain. Probably the processor was at its power limit, which
+both agents shared; two real PCs do not share it. That is not proven.
+
+- Quality matches one plain ffmpeg run: SSIM 0.9926 and 0.9927, all 3600 frames
+  present, timing within 1 ms.
+- The second agent was ended during the work: all pieces were still finished.
+- **This PC's hardware encoder (`h264_qsv`) alone needed 25 s** where x264 on 8
+  threads needed 130 s, with SSIM 0.9873 and a 7 % smaller file.
+
 ## Still open
 
 - Everything between two real PCs, including sleep and a pulled cable.

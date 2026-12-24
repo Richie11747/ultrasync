@@ -5,6 +5,10 @@ The worker is llama.cpp's RPC server, which its authors call insecure and which
 has had remote code execution bugs (for example CVE-2026-34159). Treat pairing
 as giving the other PC control of your user account.
 
+It can also run the programs you list with `usync allow`, with any arguments and
+with your user rights. The list is empty by default. A program such as ffmpeg
+can read and write any of your files.
+
 What protects you from everyone else:
 
 - All traffic uses TLS 1.3. Each side accepts only the exact certificate pinned

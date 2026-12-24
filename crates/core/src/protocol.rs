@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
 pub const MAX_FRAME: u32 = 64 * 1024;
@@ -38,6 +38,21 @@ pub enum OpenKind {
     Worker { engine: String },
     /// Raw bytes to and from a running worker.
     Tunnel { worker: u64 },
+    /// Run a program on one file. After `Ok` the client sends the input. The
+    /// server sends `Running` every [`HEARTBEAT`], then `Done` and the output,
+    /// or `Failed`.
+    Job(Job),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Job {
+    /// Name of a program the other PC has allowed.
+    pub program: String,
+    /// `{in}` and `{out}` stand for the files.
+    pub args: Vec<String>,
+    pub input_bytes: u64,
+    pub input_ext: String,
+    pub output_ext: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,6 +60,9 @@ pub enum Reply {
     Ok,
     Info { name: String, app_version: String, system: SystemInfo },
     Worker { id: u64 },
+    Running,
+    Done { bytes: u64 },
+    Failed(String),
     Error(String),
 }
 

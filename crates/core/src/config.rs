@@ -1,7 +1,10 @@
 use crate::identity::{Fingerprint, Identity};
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub const DEFAULT_PORT: u16 = 47800;
 pub const DEFAULT_PAIR_PORT: u16 = 47801;
@@ -18,6 +21,8 @@ pub struct Config {
     pub port: u16,
     /// Port that is open only while `usync pair --listen` runs.
     pub pair_port: u16,
+    /// Programs that paired PCs may run here, by name. Empty by default.
+    pub programs: BTreeMap<String, PathBuf>,
 }
 
 impl Default for Config {
@@ -26,6 +31,7 @@ impl Default for Config {
             name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "pc".into()),
             port: DEFAULT_PORT,
             pair_port: DEFAULT_PAIR_PORT,
+            programs: BTreeMap::new(),
         }
     }
 }

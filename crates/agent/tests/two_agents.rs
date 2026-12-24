@@ -66,3 +66,63 @@ async fn agent_survives_garbage_and_oversized_probe() {
     assert!(e.to_string().contains("too large"), "{e:#}");
     assert!(client::open(&a.home, &b.peer, OpenKind::Info).await.is_ok());
 }
+
+mod jobs {
+    use super::*;
+    use usync_jobs::{map, program};
+
+    /// Copies its input; exists on every Windows.
+    fn copy() -> Vec<String> {
+        ["/d", "/c", "copy", "/b", "{in}", "{out}"].map(String::from).to_vec()
+    }
+
+    fn inputs(dir: &std::path::Path, n: usize) -> Vec<map::Task> {
+        let files: Vec<_> = (0..n).map(|i| dir.join(format!("{i}.txt"))).collect();
+        for (i, f) in files.iter().enumerate() {
+            std::fs::write(f, vec![i as u8; 300_000]).unwrap();
+        }
+        map::tasks(&files, &dir.join("out"), "bin").unwrap()
+    }
+
+    fn check(tasks: &[map::Task]) {
+        for (i, t) in tasks.iter().enumerate() {
+            assert_eq!(std::fs::read(&t.output).unwrap(), vec![i as u8; 300_000]);
+        }
+        // No temporary files are left next to the results.
+        assert_eq!(std::fs::read_dir(tasks[0].output.parent().unwrap()).unwrap().count(), tasks.len());
+    }
+
+    #[tokio::test]
+    async fn both_pcs_do_the_work() {
+        let ((a, _ta), (b, _tb)) = (node("A").await, node("B").await);
+        b.home.save_peer(a.peer.clone()).unwrap();
+        program::allow(&b.home, "cmd").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = inputs(dir.path(), 30);
+        let s = map::run(&a.home, &[b.peer.clone()], "cmd", &copy(), &tasks).await.unwrap();
+        assert_eq!(s.local + s.remote, 30);
+        assert!(s.local > 0 && s.remote > 0, "{s:?}");
+        check(&tasks);
+    }
+
+    #[tokio::test]
+    async fn programs_are_refused_until_allowed_and_the_work_still_ends() {
+        let ((a, _ta), (b, _tb)) = (node("A").await, node("B").await);
+        b.home.save_peer(a.peer.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = inputs(dir.path(), 5);
+        let s = map::run(&a.home, &[b.peer.clone()], "cmd", &copy(), &tasks).await.unwrap();
+        assert_eq!(s, map::Summary { local: 5, remote: 0 });
+        check(&tasks);
+    }
+
+    #[tokio::test]
+    async fn a_failing_program_is_reported() {
+        let (a, _ta) = node("A").await;
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = inputs(dir.path(), 2);
+        let fail = ["/d", "/c", "exit", "3"].map(String::from);
+        let e = map::run(&a.home, &[], "cmd", &fail, &tasks).await.unwrap_err();
+        assert!(e.to_string().contains("2 of 2"), "{e:#}");
+    }
+}

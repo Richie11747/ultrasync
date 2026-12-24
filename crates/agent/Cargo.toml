@@ -8,6 +8,7 @@ license.workspace = true
 usync-core.workspace = true
 usync-net.workspace = true
 usync-ai.workspace = true
+usync-jobs.workspace = true
 anyhow.workspace = true
 getrandom.workspace = true
 tokio.workspace = true

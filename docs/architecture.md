@@ -13,6 +13,7 @@ task coordinates it.
 | `net` | discovery (mDNS), pairing, TLS, tunnel, link measurement |
 | `planner` | decides where a model runs; pure functions |
 | `ai` | installs and runs llama.cpp, downloads models, reads GGUF headers |
+| `jobs` | shares files between the PCs, converts videos |
 | `agent` | serves the paired PC |
 | `cli` | commands |
 
@@ -26,10 +27,18 @@ task coordinates it.
 - **Job objects** make Windows end the engines when `usync` ends, even by a crash.
 - **`--n-gpu-layers` is the split.** With a CPU build of llama.cpp the only
   offload device is the peer, so the option states how many layers go there.
+- **Jobs are pulled, not assigned.** A free PC takes the next file, so no speed
+  estimate is needed. A PC with nothing left repeats a file the other one still
+  works on, and the first result counts. A slow or lost PC cannot hold up the end.
+- **A job's lifetime is its connection**, as with the worker. Only the file
+  extension is taken from the other PC, never a name or path.
+- **Videos are cut at key frames without re-encoding**, converted in pieces and
+  joined. The sound is converted once, in one piece. The number of frames is
+  compared before the result is saved.
 - **No TLS session resumption.** It would skip the certificate check and let an
   unpaired PC back in.
 
 ## Not built yet
 
-File transfer and remote jobs, shared mouse, keyboard and clipboard, a window
+Folder transfer, shared mouse, keyboard and clipboard, a window
 and installer, tensor parallelism, RDMA over USB4.

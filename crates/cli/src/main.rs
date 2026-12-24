@@ -4,12 +4,18 @@ mod serve;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::{io::Write, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use tokio::net::TcpListener;
 use usync_core::{
     protocol::{OpenKind, Reply},
     Home, Peer,
 };
+use usync_jobs::{map, video};
 use usync_net::{client, discovery, pairing, probe};
 
 /// Joins two Windows PCs into one small cluster.
@@ -53,6 +59,50 @@ enum Command {
         #[arg(long, default_value_t = 8080)]
         port: u16,
     },
+    /// Convert one video on both PCs. Needs ffmpeg on both.
+    Video {
+        input: PathBuf,
+        /// Default: the input's name with "-converted.mp4".
+        output: Option<PathBuf>,
+        /// libx264, libx265 or another ffmpeg encoder with -crf and -preset.
+        #[arg(long, default_value = "libx264")]
+        codec: String,
+        /// Quality, lower is better.
+        #[arg(long, default_value_t = 20)]
+        crf: u32,
+        #[arg(long, default_value = "medium")]
+        preset: String,
+        /// Seconds per piece.
+        #[arg(long, default_value_t = 10)]
+        piece: u32,
+        /// Use only this PC, for comparison.
+        #[arg(long)]
+        alone: bool,
+    },
+    /// Run a program on many files, shared between both PCs.
+    ///
+    /// Example: usync map --to small --ext jpg photos\*.png -- ffmpeg -i {in} -vf scale=1920:-1 {out}
+    Map {
+        /// Input files; * and ? work in the file name.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Folder for the results.
+        #[arg(long)]
+        to: PathBuf,
+        /// Extension of the results.
+        #[arg(long)]
+        ext: String,
+        /// Use only this PC, for comparison.
+        #[arg(long)]
+        alone: bool,
+        /// Program and its arguments, with {in} and {out} for the files.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Let paired PCs run a program on this PC, for example ffmpeg.
+    Allow { program: String },
+    /// Take that permission back.
+    Disallow { program: String },
     /// Look for problems on this PC.
     Doctor,
     /// Allow incoming connections from the local subnet (as administrator).
@@ -87,8 +137,85 @@ async fn main() -> Result<()> {
         }
         Command::Plan(o) => serve::explain(&home, o).await,
         Command::Serve { options, port } => serve::run(&home, options, port).await,
+        Command::Video { input, output, codec, crf, preset, piece, alone } => {
+            let output = output.unwrap_or_else(|| {
+                let mut name = input.file_stem().unwrap_or_default().to_os_string();
+                name.push("-converted.mp4");
+                input.with_file_name(name)
+            });
+            let o = video::Options { codec, crf, preset, piece };
+            let start = Instant::now();
+            let s = video::convert(&home, &helpers(&home, alone)?, &input, &output, &o).await?;
+            println!("Saved {}", output.display());
+            report(&s, start);
+            Ok(())
+        }
+        Command::Map { inputs, to, ext, alone, command } => {
+            let tasks = map::tasks(&expand(inputs)?, &to, &ext)?;
+            let start = Instant::now();
+            let s = map::run(&home, &helpers(&home, alone)?, &command[0], &command[1..], &tasks).await?;
+            report(&s, start);
+            Ok(())
+        }
+        Command::Allow { program } => {
+            let (name, path) = usync_jobs::program::allow(&home, &program)?;
+            println!("Paired PCs may now run {name} here ({}).", path.display());
+            Ok(())
+        }
+        Command::Disallow { program } => {
+            let mut config = home.config()?;
+            if config.programs.remove(&program.to_lowercase()).is_none() {
+                bail!("{program} was not allowed");
+            }
+            home.save_config(&config)?;
+            println!("Paired PCs may no longer run {program} here.");
+            Ok(())
+        }
         Command::Doctor => doctor::run(),
         Command::Firewall => menu::firewall(),
+    }
+}
+
+fn helpers(home: &Home, alone: bool) -> Result<Vec<Peer>> {
+    if alone { Ok(vec![]) } else { peers(home) }
+}
+
+fn report(s: &map::Summary, start: Instant) {
+    println!("{:.0} s in total. This PC did {}, the other PC {}.", start.elapsed().as_secs_f64(), s.local, s.remote);
+}
+
+/// Windows shells leave * and ? to the program.
+fn expand(inputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut files = vec![];
+    for p in inputs {
+        let pattern = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        if !pattern.contains(['*', '?']) {
+            files.push(p);
+            continue;
+        }
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let before = files.len();
+        for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let e = e?;
+            if e.file_type()?.is_file() && matches(pattern.as_bytes(), e.file_name().to_string_lossy().to_lowercase().as_bytes()) {
+                files.push(e.path());
+            }
+        }
+        if files.len() == before {
+            bail!("no file matches {}", p.display());
+        }
+        files[before..].sort();
+    }
+    Ok(files)
+}
+
+fn matches(pattern: &[u8], name: &[u8]) -> bool {
+    match (pattern, name) {
+        ([], []) => true,
+        ([b'*', rest @ ..], _) => (0..=name.len()).any(|i| matches(rest, &name[i..])),
+        ([b'?', p @ ..], [_, n @ ..]) => matches(p, n),
+        ([a, p @ ..], [b, n @ ..]) => a == b && matches(p, n),
+        _ => false,
     }
 }
 
@@ -210,4 +337,14 @@ async fn bench(home: &Home) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wildcards() {
+        let m = |p: &str, n: &str| super::matches(p.as_bytes(), n.as_bytes());
+        assert!(m("*.png", "a.b.png") && m("*", "x") && m("a?c*", "abcd"));
+        assert!(!m("*.png", "a.jpg") && !m("a?c", "ac"));
+    }
 }
