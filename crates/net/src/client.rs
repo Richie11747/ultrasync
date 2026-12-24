@@ -45,10 +45,15 @@ async fn connect_addr(home: &Home, peer: &Peer, addr: &str) -> Result<Stream> {
 
 /// Connects and starts a stream of the given kind.
 pub async fn open(home: &Home, peer: &Peer, kind: OpenKind) -> Result<(Stream, Reply)> {
+    // Starting a worker may first download the engine on the other PC.
+    let limit = match kind {
+        OpenKind::Worker { .. } => Duration::from_secs(600),
+        _ => Duration::from_secs(30),
+    };
     let mut s = connect(home, peer).await?;
     frame::write(&mut s, &Open { version: PROTOCOL_VERSION, kind }).await?;
     // In TLS 1.3 the client only learns here whether the server accepted it.
-    let reply = timeout(Duration::from_secs(30), frame::read::<Reply>(&mut s))
+    let reply = timeout(limit, frame::read::<Reply>(&mut s))
         .await
         .context("the peer did not reply")?
         .context("the peer closed the connection (is this device still paired there?)")?;

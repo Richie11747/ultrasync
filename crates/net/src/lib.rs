@@ -5,3 +5,4 @@ pub mod frame;
 pub mod pairing;
 pub mod probe;
 pub mod tls;
+pub mod tunnel;

@@ -2,6 +2,7 @@
 //! client and one [`Reply`] from the server; what follows depends on the kind.
 use crate::sysinfo::SystemInfo;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -11,6 +12,10 @@ pub const MAX_FRAME: u32 = 64 * 1024;
 
 /// Upper bound of one throughput run.
 pub const MAX_PROBE_BYTES: u64 = 1 << 30;
+
+pub const HEARTBEAT: Duration = Duration::from_secs(3);
+/// Silence after which the other side is considered gone.
+pub const HEARTBEAT_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Open {
@@ -28,12 +33,18 @@ pub enum OpenKind {
     Upload { bytes: u64 },
     /// The server sends this many bytes.
     Download { bytes: u64 },
+    /// Start an AI worker. It lives as long as this connection, on which both
+    /// sides send one heartbeat byte every [`HEARTBEAT`].
+    Worker { engine: String },
+    /// Raw bytes to and from a running worker.
+    Tunnel { worker: u64 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
     Ok,
     Info { name: String, app_version: String, system: SystemInfo },
+    Worker { id: u64 },
     Error(String),
 }
 

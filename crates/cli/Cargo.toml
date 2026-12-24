@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 usync-core.workspace = true
 usync-net.workspace = true
+usync-ai.workspace = true
+usync-planner.workspace = true
 usync-agent.workspace = true
 anyhow.workspace = true
 clap.workspace = true

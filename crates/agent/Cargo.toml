@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 usync-core.workspace = true
 usync-net.workspace = true
+usync-ai.workspace = true
 anyhow.workspace = true
+getrandom.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 

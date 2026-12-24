@@ -1,4 +1,5 @@
 mod doctor;
+mod serve;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -39,6 +40,18 @@ enum Command {
     Status,
     /// Measure the encrypted link to each paired PC.
     Bench,
+    /// Download a model from Hugging Face. Without a file name, lists the files.
+    Pull { repo: String, file: Option<String> },
+    /// Explain where a model would run, without starting it.
+    Plan(serve::Options),
+    /// Run a model on one or both PCs, with an OpenAI-compatible API.
+    Serve {
+        #[command(flatten)]
+        options: serve::Options,
+        /// Local port of the API.
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+    },
     /// Look for problems on this PC.
     Doctor,
 }
@@ -47,6 +60,7 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::open(cli.home)?;
+    usync_ai::job::end_children_with_us()?;
     match cli.command {
         Command::Agent => agent(home).await,
         Command::Pair { listen: true, .. } => pair_listen(&home).await,
@@ -60,6 +74,13 @@ async fn main() -> Result<()> {
         },
         Command::Status => status(&home).await,
         Command::Bench => bench(&home).await,
+        Command::Pull { repo, file } => {
+            let path = usync_ai::model::pull(&home, &repo, file.as_deref())?;
+            println!("Saved {}", path.display());
+            Ok(())
+        }
+        Command::Plan(o) => serve::explain(&home, o).await,
+        Command::Serve { options, port } => serve::run(&home, options, port).await,
         Command::Doctor => doctor::run(),
     }
 }
