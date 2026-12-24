@@ -50,7 +50,8 @@ pub async fn run(home: &Path) -> Result<()> {
             }
             "8" => {
                 let model = ask("Model name or path: ")?.unwrap_or_default();
-                usync(home, &["serve", &model])
+                let layers = ask("Layers on the other PC (Enter to decide automatically): ")?.unwrap_or_default();
+                usync(home, if layers.is_empty() { vec!["serve", &model] } else { vec!["serve", &model, "--peer-layers", &layers] }.as_slice())
             }
             "0" => return Ok(()),
             _ => continue,

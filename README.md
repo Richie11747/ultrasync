@@ -6,11 +6,20 @@ model too large for either PC can run on both.
 **Status: early development.** Tested so far only with two agents on a single
 PC, not yet on two separate machines.
 
+**[Návod po slovensky](docs/navod-sk.md)**
+
 ## What it does not do
 
 Two PCs do not become one faster Windows. Games and ordinary programs do not
 speed up. Splitting a model adds **memory, not speed**: the PCs take turns. When
 a model fits on one PC, UltraSync runs it there and says so.
+
+## Requirements
+
+- Two PCs with 64-bit Windows 10 (version 1803 or newer) or Windows 11, on the
+  same network. An older CPU is fine, no graphics card is needed.
+- For AI models, the [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+  on both PCs, and enough free memory in total for the model.
 
 ## Use
 
