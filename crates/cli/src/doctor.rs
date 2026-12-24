@@ -42,6 +42,9 @@ pub fn run() -> Result<()> {
     if s.cpu_load > 30.0 {
         println!("  ! Other programs are using the CPU, benchmarks will be too low now.");
     }
+    if let Err(e) = usync_ai::engine::check_runtime() {
+        println!("  ! {e}");
+    }
     let out = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .output()

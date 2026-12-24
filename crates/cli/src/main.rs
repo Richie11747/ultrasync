@@ -1,4 +1,5 @@
 mod doctor;
+mod menu;
 mod serve;
 
 use anyhow::{bail, Context, Result};
@@ -19,7 +20,7 @@ struct Cli {
     #[arg(long, global = true)]
     home: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -54,6 +55,8 @@ enum Command {
     },
     /// Look for problems on this PC.
     Doctor,
+    /// Allow incoming connections from the local subnet (as administrator).
+    Firewall,
 }
 
 #[tokio::main]
@@ -61,7 +64,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::open(cli.home)?;
     usync_ai::job::end_children_with_us()?;
-    match cli.command {
+    let Some(command) = cli.command else {
+        return menu::run(home.path()).await;
+    };
+    match command {
         Command::Agent => agent(home).await,
         Command::Pair { listen: true, .. } => pair_listen(&home).await,
         Command::Pair { addr, .. } => pair_connect(&home, addr).await,
@@ -82,6 +88,7 @@ async fn main() -> Result<()> {
         Command::Plan(o) => serve::explain(&home, o).await,
         Command::Serve { options, port } => serve::run(&home, options, port).await,
         Command::Doctor => doctor::run(),
+        Command::Firewall => menu::firewall(),
     }
 }
 

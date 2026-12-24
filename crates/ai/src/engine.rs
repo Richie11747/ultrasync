@@ -13,10 +13,21 @@ use usync_core::Home;
 pub const BUILD: &str = "b13685";
 const SHA256: &str = "d8545d76f1a1fd14005ea7b368d3ff04a48c6d7bbbf50f27487a6bb252f3f8ba";
 
+/// llama.cpp's Windows build needs these and does not include them.
+pub fn check_runtime() -> Result<()> {
+    let found = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"].iter().all(|f| system32(f).exists());
+    ensure!(
+        found,
+        "the Visual C++ runtime is missing, AI models need it. Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    );
+    Ok(())
+}
+
 static INSTALL: Mutex<()> = Mutex::new(());
 
 /// Returns the engine's directory, installing it on first use. Blocking.
 pub fn ensure(home: &Home) -> Result<PathBuf> {
+    check_runtime()?;
     let _one_at_a_time = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     let base = home.path().join("engine");
     let dir = base.join(BUILD);

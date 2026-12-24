@@ -14,10 +14,13 @@ a model fits on one PC, UltraSync runs it there and says so.
 
 ## Use
 
-Build with `cargo build --release`, copy `usync.exe` to both PCs, and allow it in
-the firewall on both, as administrator:
+Download `usync.exe` from [Releases](../../releases) to both PCs and start it with
+a double click. A menu leads through the setup. The file is not signed yet, so
+Windows SmartScreen may warn. To build it yourself: `cargo build --release`.
 
-    powershell -ExecutionPolicy Bypass -File scripts\allow-firewall.ps1 target\release\usync.exe
+The same from a terminal, on both PCs, as administrator:
+
+    usync firewall
 
 Pair once. Both PCs show a code; confirm only if the codes match.
 

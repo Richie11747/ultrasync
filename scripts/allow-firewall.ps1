@@ -1,11 +1,12 @@
 #Requires -RunAsAdministrator
 # Allows usync.exe to accept connections, from the local subnet only.
 param([Parameter(Mandatory)][string]$Usync)
+# These cmdlets ignore $ErrorActionPreference of the caller, hence -ErrorAction below.
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path $Usync).Path
-Get-NetFirewallRule -DisplayName 'usync' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+Get-NetFirewallRule -DisplayName 'usync' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop
 New-NetFirewallRule -DisplayName 'usync' -Direction Inbound -Action Allow -Program $path `
-  -Protocol TCP -LocalPort 47800, 47801 -RemoteAddress LocalSubnet -Profile Any | Out-Null
+  -Protocol TCP -LocalPort 47800, 47801 -RemoteAddress LocalSubnet -Profile Any -ErrorAction Stop | Out-Null
 New-NetFirewallRule -DisplayName 'usync' -Direction Inbound -Action Allow -Program $path `
-  -Protocol UDP -LocalPort 5353 -RemoteAddress LocalSubnet -Profile Any | Out-Null
+  -Protocol UDP -LocalPort 5353 -RemoteAddress LocalSubnet -Profile Any -ErrorAction Stop | Out-Null
 Write-Host "Allowed $path from the local subnet."
