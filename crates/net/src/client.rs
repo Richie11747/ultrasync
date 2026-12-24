@@ -1,0 +1,59 @@
+use crate::{discovery, frame, tls};
+use anyhow::{bail, Context, Result};
+use std::time::Duration;
+use tokio::{net::TcpStream, time::timeout};
+use usync_core::{
+    protocol::{Open, OpenKind, Reply, PROTOCOL_VERSION},
+    Home, Peer,
+};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub type Stream = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// Opens an authenticated connection to a paired device.
+///
+/// Tries the last known address first. If the device moved, looks it up by
+/// its fingerprint on the local network and remembers the new address.
+pub async fn connect(home: &Home, peer: &Peer) -> Result<Stream> {
+    let first = match connect_addr(home, peer, &peer.addr).await {
+        Ok(s) => return Ok(s),
+        Err(e) => e,
+    };
+    let found = discovery::find_agent(peer.fingerprint, Duration::from_secs(3)).await?;
+    for addr in found.iter().filter(|a| a.to_string() != peer.addr) {
+        if let Ok(s) = connect_addr(home, peer, &addr.to_string()).await {
+            home.save_peer(Peer { addr: addr.to_string(), ..peer.clone() })?;
+            return Ok(s);
+        }
+    }
+    Err(first.context(format!("cannot reach {} ({})", peer.name, peer.addr)))
+}
+
+async fn connect_addr(home: &Home, peer: &Peer, addr: &str) -> Result<Stream> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .context("no answer (is `usync agent` running and allowed by the firewall?)")??;
+    tcp.set_nodelay(true)?;
+    let connector = tls::connector(&home.identity()?, tls::Trust::Only(peer.fingerprint))?;
+    timeout(HANDSHAKE_TIMEOUT, connector.connect(tls::server_name(), tcp))
+        .await
+        .context("TLS handshake timed out")?
+        .context("TLS handshake failed")
+}
+
+/// Connects and starts a stream of the given kind.
+pub async fn open(home: &Home, peer: &Peer, kind: OpenKind) -> Result<(Stream, Reply)> {
+    let mut s = connect(home, peer).await?;
+    frame::write(&mut s, &Open { version: PROTOCOL_VERSION, kind }).await?;
+    // In TLS 1.3 the client only learns here whether the server accepted it.
+    let reply = timeout(Duration::from_secs(30), frame::read::<Reply>(&mut s))
+        .await
+        .context("the peer did not reply")?
+        .context("the peer closed the connection (is this device still paired there?)")?;
+    if let Reply::Error(e) = reply {
+        bail!("{} refused: {e}", peer.name);
+    }
+    Ok((s, reply))
+}

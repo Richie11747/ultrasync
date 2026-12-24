@@ -1,0 +1,51 @@
+//! Wire protocol. Every TLS connection starts with one [`Open`] frame from the
+//! client and one [`Reply`] from the server; what follows depends on the kind.
+use crate::sysinfo::SystemInfo;
+use serde::{Deserialize, Serialize};
+
+/// Raised on every incompatible change. Both devices must run the same one.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
+pub const MAX_FRAME: u32 = 64 * 1024;
+
+/// Upper bound of one throughput run.
+pub const MAX_PROBE_BYTES: u64 = 1 << 30;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Open {
+    pub version: u32,
+    pub kind: OpenKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OpenKind {
+    /// Ask for the peer's name and hardware.
+    Info,
+    /// The server echoes 64-byte messages until the client closes.
+    Echo,
+    /// The client sends this many bytes, the server answers with one byte.
+    Upload { bytes: u64 },
+    /// The server sends this many bytes.
+    Download { bytes: u64 },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Reply {
+    Ok,
+    Info { name: String, app_version: String, system: SystemInfo },
+    Error(String),
+}
+
+/// Pairing messages, in the order they are sent.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum PairMessage {
+    /// Initiator: hash that fixes its nonce before it sees the responder's.
+    Commit { version: u32, commitment: [u8; 32] },
+    /// Responder.
+    Nonce { version: u32, nonce: [u8; 32] },
+    /// Initiator: opens the commitment.
+    Reveal { nonce: [u8; 32] },
+    /// Both, after the user has compared the codes.
+    Decision { accept: bool, name: String, port: u16 },
+}
