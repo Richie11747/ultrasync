@@ -31,7 +31,7 @@ pub fn verified(url: &str, target: &Path, sha256: &str) -> Result<()> {
     // Finished earlier, but not yet renamed.
     if !(part.exists() && hash(&part)? == sha256) {
         let ok = Command::new(system32("curl.exe"))
-            .args(["-fL", "--proto", "=https", "--retry", "3", "-C", "-", "-o"])
+            .args(["-fL", "-#", "--proto", "=https", "--retry", "3", "-C", "-", "-o"])
             .arg(&part)
             .arg(url)
             .status()

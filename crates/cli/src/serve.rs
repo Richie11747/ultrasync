@@ -25,6 +25,13 @@ pub struct Options {
     /// Run this many layers on the other PC instead of deciding automatically.
     #[arg(long)]
     peer_layers: Option<u32>,
+    /// Small model of the same family that guesses ahead on this PC. The large
+    /// one then checks several words in one trip over the network.
+    #[arg(long)]
+    draft: Option<String>,
+    /// How many tokens to guess at a time.
+    #[arg(long, default_value_t = 3)]
+    draft_max: u32,
 }
 
 struct Decision {
@@ -35,7 +42,12 @@ struct Decision {
 async fn decide(home: &Home, o: &Options, path: &Path) -> Result<Decision> {
     let gb = |b: u64| b as f64 / 1e9;
     let m = gguf::read(path)?;
-    let local = tokio::task::spawn_blocking(SystemInfo::collect).await?;
+    let mut local = tokio::task::spawn_blocking(SystemInfo::collect).await?;
+    if let Some(d) = &o.draft {
+        let need = gguf::read(&model::find(home, d)?)?.need(o.context);
+        println!("The small model needs {:.1} GB here.", gb(need));
+        local.ram_available = local.ram_available.saturating_sub(need);
+    }
     println!("Model needs {:.1} GB with {} tokens of context.", gb(m.need(o.context)), o.context);
     println!("This PC has {:.1} GB free.", gb(local.ram_available));
     // Version 0.1 joins two PCs, so the first reachable one is used.
@@ -87,6 +99,12 @@ pub async fn run(home: &Home, o: Options, port: u16) -> Result<()> {
     let mut cmd = Command::new(dir.join("llama-server.exe"));
     cmd.arg("--model").arg(&path);
     cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--ctx-size", &o.context.to_string()]);
+    if let Some(d) = &o.draft {
+        cmd.arg("--model-draft").arg(model::find(home, d)?);
+        // Always here: a guess that has to cross the network gains nothing.
+        cmd.args(["--spec-type", "draft-simple", "--spec-draft-ngl", "0"]);
+        cmd.args(["--spec-draft-n-max", &o.draft_max.to_string()]);
+    }
     cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
 
     match (d.plan, d.peer) {

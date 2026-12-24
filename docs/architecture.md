@@ -39,6 +39,11 @@ task coordinates it.
   hash and only differences are sent, in both directions. Build folders stay in the
   mirror, so repeated builds are quick. If the connection ends, a job object ends
   the command and everything it started.
+- **A background task belongs to the agent**, not to a connection. Its output and
+  the list of received files wait in the workspace until the client confirms that
+  it has the result.
+- **After a command only files with a new size or time are read.** Reading all of
+  them made virus scanners check every new file, which took longer than sending.
 - **No TLS session resumption.** It would skip the certificate check and let an
   unpaired PC back in.
 

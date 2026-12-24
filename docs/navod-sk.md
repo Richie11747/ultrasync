@@ -23,7 +23,7 @@ Wi-Fi na skúšku stačí, ale nie sieť pre hostí: tá zariadenia od seba odde
 3. Otvor ho dvojklikom. Program nie je podpísaný, preto môže Windows varovať:
    *Ďalšie informácie* → *Napriek tomu spustiť*.
 4. Zvoľ **1**. Program sa postupne spýta na všetko potrebné: firewall, doplnky a
-   či má tento PC pomáhať druhému. **Na PC 2 odpovedz `y`, na PC 1 `n`.**
+   či má tento PC pomáhať druhému. **Na PC 2 odpovedz `a`, na PC 1 `n`.**
 
 PC 2 sa potom bude hlásiť sám po každom prihlásení do Windowsu a sám sa neuspí.
 Vypneš to voľbou **10**.
@@ -32,7 +32,7 @@ Vypneš to voľbou **10**.
 
 1. Na PC 2 zvoľ **2**. Čaká na druhý počítač.
 2. Na PC 1 zvoľ **3** a stlač Enter.
-3. Na oboch sa ukáže 6-miestny kód. Ak je rovnaký, na oboch napíš `y`. Ak nie je,
+3. Na oboch sa ukáže 6-miestny kód. Ak je rovnaký, na oboch napíš `a`. Ak nie je,
    napíš `n`.
 
 PC 2 začne hneď pomáhať. Okno na ňom nechaj otvorené, môžeš ho minimalizovať.
@@ -85,6 +85,14 @@ PC 1 a zmenené súbory sa vrátia.
 
        C:\usync\usync.exe run --auto -- npm test
 
+**Na pozadí:** ak pri voľbe **11** na otázku o čakaní odpovieš `n`, úloha beží na
+PC 2 ďalej, aj keď PC 1 vypneš. Výsledok si neskôr vyzdvihneš voľbou **12**.
+PC 2 musí zostať zapnutý.
+
+**Na oboch PC naraz:** testy, ktoré sa dajú rozdeliť na časti, si PC rozdelia:
+
+    C:\usync\usync.exe run --parts 6 -- npx jest --shard={part}/{parts}
+
 S `--auto` sa PC 2 použije, len keď je PC 1 vyťažený. Bez neho sa použije vždy.
 Súbory z `.gitignore` a priečinky ako `node_modules` sa neposielajú.
 
@@ -103,8 +111,8 @@ Súbory z `.gitignore` a priečinky ako `node_modules` sa neposielajú.
 | Stále sa nespoja | Na oboch zopakuj voľbu **1**. Skontroluj, že sú v tej istej sieti a že cudzí antivírus program neblokuje. |
 | Druhý PC je `offline` | Na PC 2 musí bežať voľba **4** a PC nesmie spať. |
 | Sieť má iba 100 Mbit/s | Vymeň kábel alebo skús iný port. |
-| `ffmpeg is not allowed there` | Na PC 2 zopakuj voľbu **1** a na poslednú otázku odpovedz `y`. |
+| `ffmpeg is not allowed there` | Na PC 2 zopakuj voľbu **1** a na otázku o pomáhaní odpovedz `a`. |
 | `commands are not allowed there` | Na PC 2 spusti `C:\usync\usync.exe commands on`. |
-| Verzie nesedia (`protocol`) | Na oboch PC musí byť rovnaká verzia programu. |
+| Verzie nesedia (`protocol`) | Na oboch PC zvoľ **13** (aktualizovať) a usync znova otvor. |
 | Chýba Visual C++ runtime | Zopakuj voľbu **1** alebo ho nainštaluj [ručne](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
 | `not enough memory` | Zavri programy alebo zvoľ menší model. |

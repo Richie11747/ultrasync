@@ -50,6 +50,40 @@ both agents shared; two real PCs do not share it. That is not proven.
   threads needed 130 s, with SSIM 0.9873 and a 7 % smaller file. With decoding on
   the graphics chip too, as `usync video` does it: 17 to 22 s.
 
+## Over a simulated network
+
+usync 0.5.0 development version, both agents on one PC with
+`experiments/slow-link.py` between them. It limits speed and adds delay, and it
+can cut the connection. The round trip was about 2 ms in both cases.
+
+| Test | 100 Mbit/s | 1 Gbit/s |
+|---|---|---|
+| Sending a project, 100 MB and 2000 small files, version 0.4 | 40 s | 19 s |
+| The same now | 10 s | 3 s |
+| The same project again, unchanged | 0.7 s | 0.9 s |
+| Qwen3-1.7B, half on each side, tokens per second | 7.0 to 7.7 | 8.6 to 10.1 |
+| Qwen3-1.7B on one PC | 10.3 to 12.9 | 14.7 to 15.2 |
+
+With the connection cut, a running command was reported as lost after 10 s and
+ended on the other side. Videos were finished.
+
+A command split into 8 parts, each agent limited to one slow core: 49 to 51 s on
+one, 27 to 30 s on both.
+
+### A small model that guesses ahead
+
+Split over the simulated 100 Mbit/s link, half of the layers on each side, 120
+tokens, temperature 0, draft model Qwen3-0.6B Q8. Tokens per second:
+
+| Large model, task | Without | 2 guesses | 3 guesses |
+|---|---|---|---|
+| Qwen3-4B, writing code | 4.64 to 4.98 | 5.07 to 5.09 | 5.21 to 5.40 |
+| Qwen3-4B, editing given code | 4.49 to 4.67 | 4.82 to 4.89 | 5.61 to 5.65 |
+| Qwen3-1.7B, writing code | 7.1 to 7.5 | | 5.0 to 5.1 |
+
+Three rounds for 4B, two for 1.7B. The whole 4B model on one PC reached 7.5 to 7.8,
+so splitting a model that fits on one PC still makes no sense.
+
 ## Still open
 
 - Everything between two real PCs, including sleep and a pulled cable.
