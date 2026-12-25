@@ -56,7 +56,16 @@ fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(d) = dirs.pop() {
-        for e in fs::read_dir(d).unwrap() {
+        // Files may be moved away just while we look.
+        let gone = |e: std::io::Error| assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        let list = match fs::read_dir(d) {
+            Ok(l) => l,
+            Err(e) => {
+                gone(e);
+                continue;
+            }
+        };
+        for e in list {
             let p = e.unwrap().path();
             let name = p.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
             if name == ".ultrasync" {
@@ -66,7 +75,10 @@ fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
                 out.insert(format!("{name}/"), vec![]);
                 dirs.push(p);
             } else {
-                out.insert(name, fs::read(p).unwrap());
+                match fs::read(p) {
+                    Ok(content) => drop(out.insert(name, content)),
+                    Err(e) => gone(e),
+                }
             }
         }
     }
