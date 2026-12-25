@@ -42,15 +42,17 @@ struct Opened;
 
 impl Opened {
     fn new() -> Result<Self> {
+        let mut error = std::io::Error::last_os_error();
         for _ in 0..20 {
             // SAFETY: no window is needed to read or replace the clipboard.
             if unsafe { OpenClipboard(null_mut()) } != 0 {
                 return Ok(Self);
             }
+            error = std::io::Error::last_os_error();
             // Another program is using it.
             std::thread::sleep(Duration::from_millis(20));
         }
-        bail!("another program keeps the clipboard")
+        bail!("the PC is locked, or another program keeps the clipboard: {error}")
     }
 }
 
@@ -186,29 +188,53 @@ impl Clipboard {
             // SAFETY: no arguments. What was copied before the start stays here.
             let mut seen = unsafe { GetClipboardSequenceNumber() };
             let mut last = None;
+            // Windows gives nobody the clipboard while the PC is locked, so
+            // what came meanwhile waits here until the user is back.
+            let mut waiting: Option<Clip> = None;
+            let mut failed = 0;
             loop {
-                match rx.recv_timeout(POLL) {
+                match rx.recv_timeout(if failed > 0 { POLL * 5 } else { POLL }) {
                     Ok(clip) => {
                         // Remembered, so that it is not sent back.
                         last = Some(hash(&clip));
-                        if let Err(e) = write(&clip) {
-                            eprintln!("clipboard: {e:#}");
-                        }
-                        continue;
+                        (waiting, failed) = (Some(clip), 0);
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 let now = unsafe { GetClipboardSequenceNumber() };
+                if let Some(clip) = &waiting {
+                    // Something copied here in the meantime is newer.
+                    if failed == 0 || now == seen {
+                        match write(clip) {
+                            Ok(()) => (waiting, failed) = (None, 0),
+                            Err(e) => {
+                                if failed == 0 {
+                                    eprintln!("clipboard: {e:#}");
+                                }
+                                failed += 1;
+                                seen = now;
+                            }
+                        }
+                        continue;
+                    }
+                    (waiting, failed) = (None, 0);
+                }
                 if now == seen {
                     continue;
                 }
-                seen = now;
                 let Some(me) = me.upgrade() else { return };
                 if !me.on() {
+                    seen = now;
                     continue;
                 }
-                match read() {
+                let content = read();
+                if content.is_err() && failed < 5 {
+                    failed += 1;
+                    continue;
+                }
+                (seen, failed) = (now, 0);
+                match content {
                     Ok(Some(c)) if last != Some(hash(&c)) => {
                         last = Some(hash(&c));
                         runtime.spawn(async move { me.send(Arc::new(c)).await });

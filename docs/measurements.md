@@ -84,9 +84,32 @@ tokens, temperature 0, draft model Qwen3-0.6B Q8. Tokens per second:
 Three rounds for 4B, two for 1.7B. The whole 4B model on one PC reached 7.5 to 7.8,
 so splitting a model that fits on one PC still makes no sense.
 
+### Shared folders and the window, version 0.6
+
+Both copies on one PC with Windows Defender, connected directly, so the disk and
+processor did the work of two PCs. 5000 files of 5 kB and one of 537 MB:
+
+| Test | Time |
+|---|---|
+| Reading the folder for the first time | 8 s |
+| First copy, new files written in place | 10 s |
+| The same with files moved from a temporary folder | 52 s |
+| 5 bytes changed in the 537 MB file | 4 to 7 s |
+| One new small file | 2.5 s, of which 2 s wait whether it is still being written |
+| A folder with 100 files renamed | 4.5 s |
+
+All files were identical afterwards. Creating 600 small files a second and more
+is possible only without moving them between folders; that alone limits it to about
+150 a second here.
+
+Memory of `UltraSync.exe`: 160 MB with the window open, most of it the web view,
+and 10 MB with the window closed.
+
 ## Still open
 
 - Everything between two real PCs, including sleep and a pulled cable.
+- Waking, restarting and shutting down the other PC, and the firewall prompt.
+- The shared clipboard after a locked PC is unlocked.
 - A model that does not fit on one PC.
 - distributed-llama (tensor parallelism) on one and two PCs. It goes into the
   product only if it is at least 15 % faster than one PC.

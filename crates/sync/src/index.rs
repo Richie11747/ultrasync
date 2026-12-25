@@ -93,6 +93,12 @@ fn matches(pattern: &[u8], name: &[u8]) -> bool {
     }
 }
 
+const BIG: u64 = 1 << 20;
+
+/// Date of a new file while we are still writing it: some moment in 1980 that
+/// no real file has. If the PC goes off meanwhile, the next scan removes it.
+pub const UNFINISHED: u64 = 318_398_706_765_432_100;
+
 pub fn mtime(m: &fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
 }
@@ -215,6 +221,12 @@ pub fn scan(root: &Path, skip: &[String], state: &mut State, progress: &(dyn Fn(
                 continue;
             }
             let (size, time) = (m.len(), mtime(&m));
+            if time == UNFINISHED {
+                let _ = fs::remove_file(e.path());
+                out.blocked.push(k);
+                out.unsettled = true;
+                continue;
+            }
             if let Some(i) = known.item.as_mut().filter(|i| i.size == size && i.mtime == time && !i.is_dir()) {
                 i.path = path;
                 continue;
@@ -228,10 +240,11 @@ pub fn scan(root: &Path, skip: &[String], state: &mut State, progress: &(dyn Fn(
         }
     }
 
-    let next = AtomicUsize::new(0);
+    unread.sort_by_key(|u| u.size > BIG);
+    let small = unread.partition_point(|u| u.size <= BIG);
     let results = Mutex::new(vec![]);
-    let read = || {
-        while let Some(u) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
+    let read = |next: &AtomicUsize, end: usize| {
+        while let Some(u) = unread[..end].get(next.fetch_add(1, Ordering::Relaxed)) {
             let r = hash_file(&u.full).and_then(|h| {
                 let m = fs::metadata(&u.full)?;
                 Ok((m.len() == u.size && mtime(&m) == u.mtime).then_some(h))
@@ -241,12 +254,16 @@ pub fn scan(root: &Path, skip: &[String], state: &mut State, progress: &(dyn Fn(
             progress(all.len(), unread.len());
         }
     };
-    // More than a few at a time would only make a hard disk slower.
-    std::thread::scope(|s| {
-        for _ in 0..unread.len().min(4) {
-            s.spawn(read);
-        }
-    });
+    // Small files mostly wait for the virus scanner. Several large ones at a
+    // time would only make a hard disk slower.
+    for (start, end, threads) in [(0, small, 16), (small, unread.len(), 3)] {
+        let next = AtomicUsize::new(start);
+        std::thread::scope(|s| {
+            for _ in 0..(end - start).min(threads) {
+                s.spawn(|| read(&next, end));
+            }
+        });
+    }
     for (u, r) in results.into_inner().unwrap() {
         match r {
             Ok(Some(hash)) => {
@@ -316,6 +333,20 @@ mod tests {
 
     fn here(s: &State) -> Vec<&str> {
         s.files.iter().filter(|(_, k)| k.item.is_some()).map(|(k, _)| k.as_str()).collect()
+    }
+
+    #[test]
+    fn a_half_written_file_is_removed() {
+        let d = Dir::new();
+        d.write("half.txt", "1");
+        d.write("whole.txt", "1");
+        let f = |n: &str| d.0.path().join(n);
+        fs::File::options().write(true).open(f("half.txt")).unwrap().set_modified(time(UNFINISHED)).unwrap();
+        let mut s = State::default();
+        assert!(d.scan(&mut s).unsettled);
+        assert!(!f("half.txt").exists() && f("whole.txt").exists());
+        assert!(!d.scan(&mut s).unsettled);
+        assert_eq!(here(&s), ["whole.txt"]);
     }
 
     #[test]

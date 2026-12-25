@@ -8,8 +8,6 @@ use std::{
     process::ExitStatus,
 };
 
-const FIREWALL: &str = include_str!("../../../scripts/allow-firewall.ps1");
-
 const MENU: &str = "
   UltraSync: two Windows PCs, one small cluster
 
@@ -165,30 +163,4 @@ pub fn ask(prompt: &str) -> Result<Option<String>> {
     let n = std::io::stdin().read_line(&mut line)?;
     // Paths copied in Explorer come with quotes.
     Ok((n > 0).then(|| line.trim().trim_matches('"').to_string()))
-}
-
-pub fn powershell(command: &str) -> Result<ExitStatus> {
-    usync_core::job::command("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command])
-        // Passed as a variable, so that no path can break the quoting.
-        .env("USYNC_EXE", std::env::current_exe()?)
-        .status()
-        .context("starting PowerShell")
-}
-
-/// False if the user declined or it failed.
-pub fn elevate_firewall() -> Result<bool> {
-    let status = powershell(
-        "try { $p = Start-Process -FilePath $env:USYNC_EXE -ArgumentList 'firewall' -Verb RunAs -Wait -PassThru -ErrorAction Stop }
-        catch { exit 1 }
-        exit $p.ExitCode",
-    )?;
-    Ok(status.success())
-}
-
-/// Needs administrator rights.
-pub fn firewall() -> Result<()> {
-    let status = powershell(&format!("& {{\n{FIREWALL}\n}} -Usync $env:USYNC_EXE"))?;
-    anyhow::ensure!(status.success(), "the firewall rule was not created; run this as administrator");
-    Ok(())
 }

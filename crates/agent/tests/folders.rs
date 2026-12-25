@@ -147,7 +147,11 @@ async fn both_versions_of_a_conflict_survive() {
     until("both versions on both PCs", || tree(&a.root()).len() == 3 && tree(&a.root()) == tree(&b.root())).await;
     let all: Vec<_> = tree(&a.root()).into_iter().filter(|(n, _)| n.starts_with("report")).map(|(_, c)| c).collect();
     assert!(all.contains(&b"version of A".to_vec()) && all.contains(&b"version of B, longer".to_vec()));
-    assert!(a.status().conflicts.len() + b.status().conflicts.len() >= 1);
+    // Both users see under which name the older version is.
+    let names = a.status().conflicts;
+    assert_eq!(names.len(), 1);
+    assert_eq!(names, b.status().conflicts);
+    assert!(a.root().join(&names[0]).exists() && names[0].contains('('), "{names:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

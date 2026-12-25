@@ -15,7 +15,12 @@ fn text_and_pictures_survive_the_clipboard() {
     }
     // Windows may reuse the station of an earlier run, so it need not be empty.
     let text = Clip { kind: ClipKind::Text, data: "Žltý kôň 🐎\r\n2".into() };
-    write(&text).unwrap();
+    if let Err(e) = write(&text) {
+        // Nobody gets a clipboard on a locked PC, not even this separate one.
+        assert!(format!("{e:#}").contains("os error 5"), "{e:#}");
+        println!("SKIPPED: this PC is locked");
+        return;
+    }
     assert_eq!(read().unwrap(), Some(text));
 
     let mut dib = vec![0u8; 40 + 4 * 6];

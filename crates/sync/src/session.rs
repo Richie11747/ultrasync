@@ -40,8 +40,11 @@ pub enum Msg {
     Missing,
     /// Answer to all of the following: `Done`.
     Delete(Vec<String>),
-    /// Rename your version, both sides changed this file.
+    /// Rename your version, both sides changed this file. Answer: `Renamed`,
+    /// or `Done` with the error.
     Aside(String),
+    /// New name of the older version. Without `Aside`, the starter's was older.
+    Renamed(String),
     Agree(Vec<String>),
     Done(Vec<Option<String>>),
     /// The end. `deletes` wait for the user's consent.
@@ -195,10 +198,16 @@ pub async fn answer(s: &mut Stream, mut side: Side, save: impl Fn() -> Result<()
                 write(s, &Msg::Done(short(results))).await?;
             }
             Msg::Aside(path) => {
-                let r = aside(&side, &path);
-                out.conflicts.extend(r.as_ref().ok().cloned());
-                write(s, &Msg::Done(short(vec![r.err().map(|e| format!("{e:#}"))]))).await?;
+                let answer = match aside(&side, &path) {
+                    Ok(name) => {
+                        out.conflicts.push(name.clone());
+                        Msg::Renamed(name)
+                    }
+                    Err(e) => Msg::Done(short(vec![Some(format!("{e:#}"))])),
+                };
+                write(s, &answer).await?;
             }
+            Msg::Renamed(name) => out.conflicts.push(name),
             Msg::Agree(paths) => agree(&side, &paths),
             Msg::Bye { deletes, problems } => {
                 out.ask = deletes;
@@ -250,8 +259,7 @@ fn aside(side: &Side, path: &str) -> Result<String> {
     let k = key(path);
     let mut state = side.state.lock().unwrap();
     let Some(item) = state.files.get(&k).and_then(|x| x.item.clone()) else { bail!("no such file") };
-    let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
-    let name = disk::set_aside(&side.root, &item, &pc)?;
+    let name = disk::set_aside(&side.root, &item, &side.pc)?;
     // The new name is found by the next scan.
     state.files.remove(&k);
     Ok(name)
@@ -376,10 +384,17 @@ pub async fn drive(
         // travels as a new file in the next session.
         let moved = if mine.mtime >= theirs.mtime {
             write(s, &Msg::Aside(theirs.path.clone())).await?;
-            let r = done(s, 1).await?.remove(0);
-            r.map_or(Ok(theirs.path.clone()), |e| Err(anyhow::anyhow!(e)))
+            match read(s).await? {
+                Msg::Renamed(name) => Ok(name),
+                Msg::Done(e) => Err(anyhow::anyhow!(e.into_iter().flatten().next().unwrap_or_default())),
+                _ => bail!("unexpected message"),
+            }
         } else {
-            aside(&side, &mine.path)
+            let r = aside(&side, &mine.path);
+            if let Ok(name) = &r {
+                write(s, &Msg::Renamed(name.clone())).await?;
+            }
+            r
         };
         match moved {
             Ok(name) => {

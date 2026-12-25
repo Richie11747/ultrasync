@@ -1,8 +1,7 @@
 //! Prepares a PC in one go, and starts the agent with Windows if wanted.
-use crate::{
-    menu::{ask, elevate_firewall, powershell},
-};
-use anyhow::{ensure, Context, Result};
+use crate::menu::ask;
+use anyhow::{Context, Result};
+use usync_app::tools::{self, elevate_firewall, FFMPEG, RUNTIME};
 use usync_core::{lang::{is_yes, t}, Home};
 use usync_jobs::program;
 
@@ -26,9 +25,9 @@ pub fn run(home: &Home) -> Result<()> {
         ));
     }
     println!("\n{}", t("Step 2 of 4: Visual C++ runtime, needed for AI models.", "Krok 2 zo 4: Visual C++ runtime, treba ho pre AI modely."));
-    install("Microsoft.VCRedist.2015+.x64", "Visual C++ runtime", || usync_ai::engine::check_runtime().is_ok())?;
+    install(RUNTIME, "Visual C++ runtime", || usync_ai::engine::check_runtime().is_ok())?;
     println!("\n{}", t("Step 3 of 4: ffmpeg, needed for videos and pictures.", "Krok 3 zo 4: ffmpeg, treba ho pre videá a fotky."));
-    install("Gyan.FFmpeg", "ffmpeg (100+ MB)", || program::find("ffmpeg").is_ok())?;
+    install(FFMPEG, "ffmpeg (100+ MB)", || program::find("ffmpeg").is_ok())?;
     println!("\n{}", t("Step 4 of 4: the role of this PC.", "Krok 4 zo 4: úloha tohto PC."));
     if yes(t(
         "Should this PC help the other one? It will start usync with Windows, not go to sleep by itself, and run ffmpeg for the other PC.",
@@ -54,7 +53,17 @@ pub fn run(home: &Home) -> Result<()> {
         });
     }
     println!("\n{}", t("Setup finished. Check of this PC:", "Nastavenie je hotové. Kontrola tohto PC:"));
-    crate::doctor::run()
+    usync_app::doctor::run()
+}
+
+pub fn autostart(on: bool) -> Result<()> {
+    tools::autostart(on)?;
+    println!("{}", if on {
+        t("This PC will be available after every sign-in.", "Tento PC bude k dispozícii po každom prihlásení.")
+    } else {
+        t("UltraSync no longer starts with Windows.", "UltraSync sa už nespúšťa s Windowsom.")
+    });
+    Ok(())
 }
 
 fn install(id: &str, name: &str, present: impl Fn() -> bool) -> Result<()> {
@@ -65,37 +74,11 @@ fn install(id: &str, name: &str, present: impl Fn() -> bool) -> Result<()> {
     if !yes(&format!("{} {name}?", t("Install with winget and accept the license of", "Nainštalovať cez winget a prijať licenciu:")))? {
         return Ok(());
     }
-    let status = usync_core::job::command("winget.exe")
-        .args(["install", "--exact", "--id", id, "--source", "winget"])
-        .args(["--accept-source-agreements", "--accept-package-agreements"])
-        .status();
-    if status.is_err() {
-        println!("  ! {}", t(
-            "winget is missing. Install \"App Installer\" from the Microsoft Store and repeat this step.",
-            "Chýba winget. Nainštaluj \"Inštalátor aplikácií\" (App Installer) z Microsoft Store a krok zopakuj.",
-        ));
-    } else if !present() {
+    if let Err(e) = tools::install(id) {
+        println!("  ! {e:#}");
+    }
+    if !present() {
         println!("  ! {name}: {}", t("still missing, see the messages above.", "stále chýba, pozri správy vyššie."));
     }
-    Ok(())
-}
-
-/// A minimized shortcut in the Startup folder, which users can see and delete.
-pub fn autostart(on: bool) -> Result<()> {
-    let status = powershell(if on {
-        "$ErrorActionPreference = 'Stop'
-        $l = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'usync.lnk'))
-        $l.TargetPath = $env:USYNC_EXE; $l.Arguments = 'agent'; $l.WindowStyle = 7; $l.Save()"
-    } else {
-        "$ErrorActionPreference = 'Stop'
-        $l = Join-Path ([Environment]::GetFolderPath('Startup')) 'usync.lnk'
-        if (Test-Path -LiteralPath $l) { Remove-Item -LiteralPath $l }"
-    })?;
-    ensure!(status.success(), "changing the Startup folder failed");
-    println!("{}", if on {
-        t("This PC will be available after every sign-in.", "Tento PC bude k dispozícii po každom prihlásení.")
-    } else {
-        t("usync no longer starts with Windows.", "usync sa už nespúšťa s Windowsom.")
-    });
     Ok(())
 }

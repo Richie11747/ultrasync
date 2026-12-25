@@ -5,7 +5,7 @@ pub use usync_core::paths::inside;
 
 /// Never copied: large, and rebuilt by the tools on each PC. They stay in place
 /// on the other PC, so its next build is quick.
-const SKIP: [&str; 8] = [".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".next", ".gradle"];
+const SKIP: [&str; 9] = [".git", ".ultrasync", "target", "node_modules", ".venv", "venv", "__pycache__", ".next", ".gradle"];
 const MAX_BYTES: u64 = 2_000_000_000;
 const MAX_FILES: usize = 100_000;
 
@@ -107,6 +107,7 @@ mod tests {
         w("src/a.rs", "x");
         w("node_modules/m/i.js", "x");
         w(".git/config", "x");
+        w(".ultrasync/versions/old.rs", "x");
         assert_eq!(scan(d.path()).unwrap().into_keys().collect::<Vec<_>>(), [".gitignore", "src/a.rs"]);
     }
 }

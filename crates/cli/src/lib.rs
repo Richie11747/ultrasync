@@ -1,8 +1,8 @@
-mod doctor;
+//! The command line. `UltraSync.exe` and `usync.exe` are the same program; the
+//! first one opens a window, the second one belongs to a terminal.
 mod menu;
 mod serve;
 mod setup;
-mod update;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::net::TcpListener;
+use usync_app::tools;
 use usync_core::{
     lang,
     protocol::{OpenKind, Reply, TaskInfo, TaskState},
@@ -35,7 +36,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the paired PC. Keep this running on both devices.
+    /// Open the window. This is what happens without a command.
+    App {
+        /// Only the icon next to the clock.
+        #[arg(long)]
+        hidden: bool,
+        /// Print the address of the page instead, for tests.
+        #[arg(long)]
+        no_window: bool,
+    },
+    /// The text menu for a terminal.
+    Menu,
+    /// Everything that runs in the background, without a window.
     Agent,
     /// Pair with another PC. Run with --listen on one and without on the other.
     Pair {
@@ -164,23 +176,62 @@ enum Command {
     Allow { program: String },
     /// Take that permission back.
     Disallow { program: String },
-    /// Install the newest version of usync from GitHub.
+    /// Install the newest version of UltraSync from GitHub.
     Update,
+    /// Install a program that UltraSync needs, with winget.
+    #[command(hide = true)]
+    Install { id: String },
     /// Look for problems on this PC.
     Doctor,
     /// Allow incoming connections from the local subnet (as administrator).
     Firewall,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let home = Home::open(cli.home)?;
+/// Whether a double click made the console window we are in.
+fn own_console() -> bool {
+    let mut list = [0u32; 2];
+    // SAFETY: the length matches the array.
+    unsafe { windows_sys::Win32::System::Console::GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 }
+}
+
+/// `window` tells whether this program has no console of its own.
+pub fn main(window: bool) -> Result<()> {
+    let mut cli = Cli::parse();
+    let home = Home::open(cli.home.take())?;
+    if cli.command.is_none() {
+        let app = std::env::current_exe()?.with_file_name("UltraSync.exe");
+        cli.command = Some(match (window, own_console()) {
+            (true, _) => Command::App { hidden: false, no_window: false },
+            (false, false) => Command::Menu,
+            (false, true) if app.exists() => {
+                usync_core::job::detached(app).arg("--home").arg(home.path()).spawn()?;
+                return Ok(());
+            }
+            (false, true) => {
+                // SAFETY: no arguments. Nothing was printed to the console yet.
+                unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+                Command::App { hidden: false, no_window: false }
+            }
+        });
+    }
     usync_core::job::end_children_with_us()?;
-    let Some(command) = cli.command else {
-        return menu::run(home.path()).await;
-    };
+    match cli.command {
+        Some(Command::App { hidden, no_window }) => {
+            if !no_window {
+                usync_app::log_to_file(&home)?;
+            }
+            usync_app::run(home, usync_app::Options { hidden, no_window })
+        }
+        Some(c) => tokio::runtime::Runtime::new()?.block_on(run_command_line(home, c)),
+        None => unreachable!("set above"),
+    }
+}
+
+async fn run_command_line(home: Home, command: Command) -> Result<()> {
     match command {
+        Command::App { .. } => unreachable!("handled before"),
+        Command::Menu => menu::run(home.path()).await,
+        Command::Install { id } => tools::install(&id),
         Command::Agent => agent(home).await,
         Command::Pair { listen: true, .. } => pair_listen(&home).await,
         Command::Pair { addr, .. } => pair_connect(&home, addr).await,
@@ -255,7 +306,7 @@ async fn main() -> Result<()> {
             let peer = home.peers()?.into_iter().next();
             std::process::exit(parts::run(&home, peer.as_ref(), &dir, &line, parts, &get).await?)
         }
-        Command::Update => update::run(),
+        Command::Update => usync_app::update::run(),
         Command::Tasks => {
             let tasks = tasks(&home, &first_peer(&home)?).await?;
             if tasks.is_empty() {
@@ -312,8 +363,8 @@ async fn main() -> Result<()> {
             println!("Paired PCs may no longer run {program} here.");
             Ok(())
         }
-        Command::Doctor => doctor::run(),
-        Command::Firewall => menu::firewall(),
+        Command::Doctor => usync_app::doctor::run(),
+        Command::Firewall => tools::firewall(),
     }
 }
 

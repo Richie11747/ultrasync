@@ -514,6 +514,7 @@ impl Engine {
 
     fn side(&self, e: &Entry, f: &Folder) -> Side {
         Side {
+            pc: self.home.config().map(|c| c.name).unwrap_or_default(),
             root: f.path.clone(),
             skip: f.skip.clone(),
             state: e.state.clone(),

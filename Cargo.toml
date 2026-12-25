@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/net", "crates/planner", "crates/ai", "crates/jobs", "crates/sync", "crates/agent", "crates/cli"]
+members = ["crates/app", "crates/core", "crates/net", "crates/planner", "crates/ai", "crates/jobs", "crates/sync", "crates/agent", "crates/cli"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -13,6 +13,7 @@ usync-net = { path = "crates/net" }
 usync-agent = { path = "crates/agent" }
 usync-planner = { path = "crates/planner" }
 usync-jobs = { path = "crates/jobs" }
+usync-app = { path = "crates/app" }
 usync-ai = { path = "crates/ai" }
 usync-sync = { path = "crates/sync" }
 anyhow = "1"

@@ -32,6 +32,8 @@ pub struct Config {
     pub clipboard: bool,
     /// Whether paired PCs may send files into `inbox`.
     pub receive: bool,
+    /// Whether this PC stays awake while UltraSync runs, so that others can use it.
+    pub awake: bool,
     /// Folder for received files, or none for `Downloads\\UltraSync`.
     pub inbox: Option<PathBuf>,
 }
@@ -46,6 +48,7 @@ impl Default for Config {
             commands: false,
             clipboard: false,
             receive: true,
+            awake: false,
             inbox: None,
         }
     }

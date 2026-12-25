@@ -1,0 +1,28 @@
+[package]
+name = "usync-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+usync-core.workspace = true
+usync-net.workspace = true
+usync-ai.workspace = true
+usync-jobs.workspace = true
+usync-sync.workspace = true
+usync-agent.workspace = true
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+raw-window-handle = "0.6"
+rfd = { version = "0.18", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tao = "0.38"
+tokio.workspace = true
+tray-icon = { version = "0.29", default-features = false }
+windows-sys.workspace = true
+wry = "0.58"
+getrandom.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

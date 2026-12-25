@@ -1,15 +1,19 @@
 # UltraSync (working title)
 
-Joins two Windows PCs into one small cluster:
+Joins two Windows PCs, also an older one, directly and without a cloud.
 
-- **Shared work.** Converting a video or processing many files runs on both PCs
-  at once and finishes sooner.
-- **Commands on the other PC.** Builds, tests and other heavy commands can run
-  there, by hand or automatically when this PC is busy.
+![The window of UltraSync with two connected PCs](docs/images/overview.png)
+
+- **Shared folders.** The same files on both PCs, in both directions or as a
+  backup in one. Deleted and replaced files can be brought back for 30 days.
+- **Files and clipboard.** Drag files into the window to send them. Copy text or
+  a picture on one PC and paste it on the other.
+- **Shared work.** Converting videos or processing many files runs on both PCs at
+  once. Builds, tests and other commands can run on the other PC.
 - **Shared memory for AI.** A model too large for either PC can run on both.
 
-**Status: early development.** Tested so far only with two agents on a single
-PC, not yet on two separate machines.
+**Status: early development.** Tested so far only with two copies on a single PC,
+not yet on two separate machines. Keep a backup of files you cannot lose.
 
 **[Návod po slovensky](docs/navod-sk.md)**
 
@@ -17,33 +21,54 @@ PC, not yet on two separate machines.
 
 Two PCs do not become one faster Windows. Games and ordinary programs do not
 speed up. Splitting a model adds **memory, not speed**: the PCs take turns. When
-a model fits on one PC, UltraSync runs it there and says so.
+a model fits on one PC, UltraSync runs it there and says so. There is no shared
+mouse and keyboard, and copying files through the clipboard is not possible yet.
 
 ## Requirements
 
 - Two PCs with 64-bit Windows 10 (version 1803 or newer) or Windows 11, on the
-  same network. An older CPU is fine, no graphics card is needed.
-- For AI models, the [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-  on both PCs, and enough free memory in total for the model.
+  same network. An older CPU is fine, no graphics card is needed. With the window
+  closed, UltraSync takes about 10 MB of memory.
+- The window uses Microsoft Edge WebView2, which Windows 11 and updated Windows 10
+  already have. Without it, the same page opens in the browser.
+- For videos ffmpeg, for AI models the Visual C++ runtime. UltraSync offers to
+  install both.
 
 ## Use
 
-Download `usync.exe` from [Releases](../../releases) to both PCs and start it with
-a double click. A menu leads through the setup. The file is not signed yet, so
-Windows SmartScreen may warn. To build it yourself: `cargo build --release`.
+1. Download `UltraSync.exe` from [Releases](../../releases) to both PCs, to a
+   folder where it can stay, and open it. The file is not signed yet, so Windows
+   SmartScreen may warn. To build it yourself: `cargo build --release`.
+2. Allow connections when it asks. It is enough on one of the two PCs, but the
+   PCs find each other more easily with both.
+3. Choose the other PC and confirm on both that the codes are the same.
 
-The menu is in Slovak on a Slovak or Czech Windows, otherwise in English.
+Closing the window leaves UltraSync running next to the clock. The language is
+Slovak on a Slovak or Czech Windows, otherwise English.
 
-The same from a terminal:
+### Shared folders
+
+Choose a folder on one PC and confirm it on the other. If both already have
+files, they are joined. If a file changed on both PCs, both versions stay, the
+older one under a new name with the name of the PC and the time.
+
+When many files disappear at once, UltraSync asks before it deletes them on the
+other PC. If a disk is missing, nothing is deleted. Old versions are in the hidden
+folder `.ultrasync` and in the options of each folder. Whole disks and folders
+of Windows cannot be shared. Links, `node_modules`, `.git` and temporary files
+are left out; the list can be changed.
+
+Do not share a folder that OneDrive or a similar program already synchronizes,
+or the live database of a running program.
+
+## In a terminal
+
+`usync.exe` is the same program for a terminal; `usync menu` is a text menu. The
+other PC must have UltraSync open, or run `usync agent`.
 
     usync setup              # once per PC: firewall, ffmpeg, start with Windows
-
-Pair once. Both PCs show a code; confirm only if the codes match.
-
-    usync pair --listen      # the PC that helps
-    usync pair               # your main PC, or: usync pair 192.168.0.20
-
-Then keep `usync agent` running on the PC that helps, and on the main one:
+    usync pair --listen      # on one PC
+    usync pair               # on the other, or: usync pair 192.168.0.20
 
     usync status             # the other PC and its free memory
     usync update             # newest version; both PCs need the same one
@@ -58,8 +83,8 @@ Then keep `usync agent` running on the PC that helps, and on the main one:
 
 ### Work on both PCs
 
-The PC that helps must allow each program once (`usync allow <program>`; `setup`
-does it for ffmpeg). Both PCs need the program installed.
+The PC that helps must allow each program once (`usync allow <program>`; for ffmpeg
+there is a switch in the settings). Both PCs need the program installed.
 
     usync video D:\videos    # a file or a folder; graphics chips of both PCs
     usync video film.mp4 --quality       # in pieces on both processors
@@ -75,7 +100,7 @@ that is faster than splitting it between two processors.
 
 ### Commands on the other PC
 
-    usync commands on                    # on the PC that helps, see SECURITY.md
+    usync commands on        # on the PC that helps, or in its settings; see SECURITY.md
 
     usync run -- npm test                # in the project folder on the other one
     usync run --auto -- cargo test       # there only if this PC is busy

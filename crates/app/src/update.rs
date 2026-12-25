@@ -1,10 +1,13 @@
-//! Replaces usync.exe by the newest release from GitHub.
+//! Replaces the programs by the newest release from GitHub.
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{fs, path::Path};
 use usync_ai::download::{get_text, verified};
 
 const REPO: &str = "Richie11747/ultrasync";
+const PROGRAMS: [&str; 2] = ["UltraSync.exe", "usync.exe"];
+/// The window looks for this text.
+pub const DONE: &str = "Updated to";
 
 #[derive(Deserialize)]
 struct Release {
@@ -22,38 +25,47 @@ pub fn run() -> Result<()> {
     let current = version(env!("CARGO_PKG_VERSION")).context("own version")?;
     let newest = list.iter().filter_map(|r| Some((version(&r.tag_name)?, &r.tag_name))).max().context("no release found")?;
     if newest.0 <= current {
-        println!("usync {} is the newest version.", env!("CARGO_PKG_VERSION"));
+        println!("UltraSync {} is the newest version.", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let tag = newest.1;
     println!("Updating {} to {tag}...", env!("CARGO_PKG_VERSION"));
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let sums = get_text(&format!("{base}/SHA256SUMS.txt"))?;
-    let hash = sums
-        .lines()
-        .find_map(|l| l.split_once(' ').filter(|(_, f)| f.trim_start_matches([' ', '*']) == "usync.exe"))
-        .context("the release has no hash for usync.exe")?
-        .0;
+    let hash = |file: &str| {
+        let line = sums.lines().find_map(|l| l.split_once(' ').filter(|(_, f)| f.trim_start_matches([' ', '*']) == file));
+        line.map(|(h, _)| h).with_context(|| format!("the release has no hash for {file}"))
+    };
     let exe = std::env::current_exe()?;
-    let new = exe.with_file_name("usync.new.exe");
-    verified(&format!("{base}/usync.exe"), &new, hash)?;
-    let out = usync_core::job::command(&new).arg("--version").output().context("the new version does not start")?;
-    ensure!(out.status.success(), "the new version does not start");
-    swap(&exe, &new)?;
-    println!("Updated to {tag}. Close all usync windows and open usync again. Update the other PC too.");
+    // The window and the terminal program must stay the same version.
+    let files: Vec<_> = PROGRAMS.iter().map(|n| exe.with_file_name(n)).filter(|p| p.exists()).collect();
+    ensure!(!files.is_empty(), "neither {} nor {} is in this folder", PROGRAMS[0], PROGRAMS[1]);
+    let mut ready = vec![];
+    for (file, name) in files.iter().map(|f| (f, f.file_name().unwrap_or_default().to_string_lossy())) {
+        let name = PROGRAMS.iter().find(|p| p.eq_ignore_ascii_case(&name)).context("unknown program")?;
+        let new = file.with_extension("new.exe");
+        verified(&format!("{base}/{name}"), &new, hash(name)?)?;
+        let out = usync_core::job::command(&new).arg("--version").output().context("the new version does not start")?;
+        ensure!(out.status.success(), "the new version does not start");
+        ready.push((file, new));
+    }
+    for (file, new) in ready {
+        swap(file, &new)?;
+    }
+    println!("{DONE} {tag}. Now restart UltraSync, and update the other PC too.");
     Ok(())
 }
 
 /// Windows cannot overwrite a running program, but it can rename it.
 fn swap(exe: &Path, new: &Path) -> Result<()> {
-    let old = exe.with_file_name("usync.old.exe");
+    let old = exe.with_extension("old.exe");
     if old.exists() {
-        fs::remove_file(&old).context("an old usync is still running, close all usync windows first")?;
+        fs::remove_file(&old).context("an old UltraSync is still running, close it first")?;
     }
-    fs::rename(exe, &old).context("replacing usync.exe")?;
+    fs::rename(exe, &old).context("replacing the program")?;
     if let Err(e) = fs::rename(new, exe) {
         fs::rename(&old, exe)?;
-        return Err(e).context("replacing usync.exe");
+        return Err(e).context("replacing the program");
     }
     Ok(())
 }

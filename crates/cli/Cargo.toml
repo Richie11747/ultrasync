@@ -6,9 +6,17 @@ license.workspace = true
 
 [[bin]]
 name = "usync"
-path = "src/main.rs"
+path = "src/bin/usync.rs"
+
+[[bin]]
+name = "UltraSync"
+path = "src/bin/UltraSync.rs"
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [dependencies]
+usync-app.workspace = true
 usync-core.workspace = true
 usync-net.workspace = true
 usync-ai.workspace = true

@@ -21,13 +21,23 @@ fn safe(s: &str) -> bool {
     !s.contains("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
 }
 
-/// Downloads a GGUF file from Hugging Face and checks its hash. Blocking.
-pub fn pull(home: &Home, repo: &str, file: Option<&str>) -> Result<PathBuf> {
+/// GGUF files in a repository, with their size. Blocking.
+pub fn list(repo: &str) -> Result<Vec<(String, u64)>> {
+    Ok(entries(repo)?.into_iter().map(|e| (e.path, e.size)).collect())
+}
+
+fn entries(repo: &str) -> Result<Vec<Entry>> {
     ensure!(safe(repo) && repo.split('/').count() == 2, "expected a repository like Qwen/Qwen3-30B-A3B-GGUF");
     let list = download::get_text(&format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"))
         .context("reading the repository (does it exist, and is it public?)")?;
     let mut entries: Vec<Entry> = serde_json::from_str(&list)?;
     entries.retain(|e| e.path.ends_with(".gguf"));
+    Ok(entries)
+}
+
+/// Downloads a GGUF file from Hugging Face and checks its hash. Blocking.
+pub fn pull(home: &Home, repo: &str, file: Option<&str>) -> Result<PathBuf> {
+    let entries = entries(repo)?;
     let Some(entry) = file.and_then(|f| entries.iter().find(|e| e.path == f)) else {
         let names: Vec<_> = entries.iter().map(|e| format!("  {}  {:.1} GB", e.path, e.size as f64 / 1e9)).collect();
         bail!("choose one of these files:\n{}", names.join("\n"));

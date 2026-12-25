@@ -65,6 +65,8 @@ pub struct Side {
     pub progress: Shared<Progress>,
     /// Where each content is, to recognize moved files.
     pub places: Arc<HashMap<String, String>>,
+    /// Name of this PC, for the second version of a file.
+    pub pc: String,
 }
 
 impl Side {
@@ -255,9 +257,13 @@ pub async fn receive(s: &mut Stream, side: &Side, items: &[Item], need: &[u32], 
 
 fn write_small(side: &Side, item: &Item, data: &[u8]) -> Result<Item> {
     ensure!(*blake3::hash(data).to_hex() == *item.hash, "the file was changed during synchronization");
+    let expected = side.known(&item.path);
+    if expected.is_none() {
+        return disk::create(&side.root, item, data);
+    }
     let tmp = disk::temporary(&side.root)?;
     fs::write(&tmp, data)?;
-    let r = disk::place(&side.root, item, &tmp, side.known(&item.path).as_ref());
+    let r = disk::place(&side.root, item, &tmp, expected.as_ref());
     if r.is_err() {
         let _ = fs::remove_file(&tmp);
     }

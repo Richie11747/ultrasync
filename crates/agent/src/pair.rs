@@ -113,8 +113,10 @@ impl Pairing {
         let mut last = None;
         for a in addrs {
             // A PC can have several addresses; use the first that answers.
-            match timeout(client::CONNECT_TIMEOUT, tokio::net::TcpStream::connect(a)).await {
-                Ok(Ok(_)) => {
+            // Closed at once: the other side serves one connection at a time.
+            let answer = timeout(client::CONNECT_TIMEOUT, tokio::net::TcpStream::connect(a)).await.map(|r| r.map(drop));
+            match answer {
+                Ok(Ok(())) => {
                     let me = self.clone();
                     return Ok(pairing::initiate(home, a, |code| me.ask(code)).await?.name);
                 }

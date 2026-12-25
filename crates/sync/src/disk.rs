@@ -76,6 +76,31 @@ pub fn place(root: &Path, item: &Item, tmp: &Path, expected: Option<&Item>) -> R
     Ok(Item { mtime: mtime(&m), ..item.clone() })
 }
 
+/// Writes a small new file straight to its place. Moving a finished one there
+/// from another folder is about eight times slower under Windows Defender.
+pub fn create(root: &Path, item: &Item, data: &[u8]) -> Result<Item> {
+    let to = inside(root, &item.path)?;
+    fs::create_dir_all(to.parent().context("no folder")?)?;
+    let mut f = match fs::File::create_new(&to) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => bail!(CHANGED),
+        f => f?,
+    };
+    let mut write = || {
+        f.set_modified(index::time(index::UNFINISHED))?;
+        io::Write::write_all(&mut f, data)?;
+        f.set_modified(index::time(item.mtime))?;
+        f.metadata()
+    };
+    match write() {
+        Ok(m) => Ok(Item { mtime: mtime(&m), ..item.clone() }),
+        Err(e) => {
+            drop(f);
+            let _ = fs::remove_file(&to);
+            Err(e.into())
+        }
+    }
+}
+
 pub fn make_dir(root: &Path, item: &Item, expected: Option<&Item>) -> Result<Item> {
     let to = inside(root, &item.path)?;
     if to.is_dir() {
@@ -284,6 +309,16 @@ mod tests {
         restore(r, &v[0].id).unwrap();
         assert_eq!(fs::read_to_string(r.join("a/x.txt")).unwrap(), "old");
         assert_eq!(versions(r)[0].size, 4);
+    }
+
+    #[test]
+    fn a_new_file_is_written_in_place() {
+        let d = folder();
+        let want = Item { path: "a/x.txt".into(), size: 3, mtime: 1_700_000_000_000_000_000, hash: "h".into() };
+        assert_eq!(create(d.path(), &want, b"abc").unwrap(), want);
+        assert_eq!(item(d.path(), "a/x.txt"), want);
+        assert!(create(d.path(), &want, b"xyz").is_err(), "must not replace a file");
+        assert_eq!(fs::read(d.path().join("a/x.txt")).unwrap(), b"abc");
     }
 
     #[test]

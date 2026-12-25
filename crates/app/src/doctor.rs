@@ -1,6 +1,6 @@
 use usync_core::lang::t;
 use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use usync_core::sysinfo::SystemInfo;
 
 #[derive(Deserialize)]
@@ -31,20 +31,26 @@ $usb4 = [bool](Get-PnpDevice -PresentOnly | Where-Object { $_.FriendlyName -matc
 ConvertTo-Json -Compress -Depth 4 @{ adapters = $adapters; usb4 = $usb4 }
 "#;
 
-pub fn run() -> Result<()> {
+/// Result of the checks, for the window and the command line.
+#[derive(Serialize)]
+pub struct Checks {
+    pub lines: Vec<String>,
+    pub problems: Vec<String>,
+}
+
+/// Takes a few seconds. Blocking.
+pub fn check() -> Result<Checks> {
     let s = SystemInfo::collect();
-    println!("{}, {} threads", s.cpu, s.threads);
-    println!(
-        "RAM {:.1} GB free of {:.1} GB, CPU load {:.0} %",
-        s.ram_available as f64 / 1e9,
-        s.ram_total as f64 / 1e9,
-        s.cpu_load
-    );
+    let mut lines = vec![
+        format!("{}, {} threads", s.cpu, s.threads),
+        format!("RAM {:.1} / {:.1} GB, CPU {:.0} %", s.ram_available as f64 / 1e9, s.ram_total as f64 / 1e9, s.cpu_load),
+    ];
+    let mut problems: Vec<String> = vec![];
     if s.cpu_load > 30.0 {
-        println!("  ! {}", t("Other programs are using the CPU, benchmarks will be too low now.", "Procesor zaťažujú iné programy, merania teraz vyjdú horšie."));
+        problems.push(t("Other programs are using the CPU, benchmarks will be too low now.", "Procesor zaťažujú iné programy, merania teraz vyjdú horšie.").into());
     }
     if let Err(e) = usync_ai::engine::check_runtime() {
-        println!("  ! {e}");
+        problems.push(e.to_string());
     }
     let out = usync_core::job::command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
@@ -53,15 +59,20 @@ pub fn run() -> Result<()> {
     ensure!(out.status.success(), "reading network settings: {}", String::from_utf8_lossy(&out.stderr));
     let report: Report = serde_json::from_slice(&out.stdout).context("unexpected PowerShell output")?;
     if report.adapters.is_empty() {
-        println!("  ! {}", t("No active network connection.", "Žiadne aktívne pripojenie k sieti."));
+        problems.push(t("No active network connection.", "Žiadne aktívne pripojenie k sieti.").into());
     }
     for a in &report.adapters {
-        println!("{} ({}): {} Mbit/s", a.name, a.description, a.speed / 1_000_000);
-        for p in problems(a) {
-            println!("  ! {p}");
-        }
+        lines.push(format!("{} ({}): {} Mbit/s", a.name, a.description, a.speed / 1_000_000));
+        problems.extend(self::problems(a).into_iter().map(String::from));
     }
-    println!("USB4: {}", if report.usb4 { "yes" } else { "no" });
+    lines.push(format!("USB4: {}", if report.usb4 { t("yes", "áno") } else { t("no", "nie") }));
+    Ok(Checks { lines, problems })
+}
+
+pub fn run() -> Result<()> {
+    let c = check()?;
+    c.lines.iter().for_each(|l| println!("{l}"));
+    c.problems.iter().for_each(|p| println!("  ! {p}"));
     Ok(())
 }
 
@@ -77,8 +88,8 @@ fn problems(a: &Adapter) -> Vec<&'static str> {
     }
     if a.category == Some(0) {
         v.push(t(
-            "Public network: Windows blocks incoming connections until usync is allowed in the firewall (menu 1).",
-            "Verejná sieť: Windows blokuje prichádzajúce spojenia, kým usync nepovolíš vo firewalle (voľba 1).",
+            "Public network: Windows blocks incoming connections until UltraSync is allowed in the firewall.",
+            "Verejná sieť: Windows blokuje prichádzajúce spojenia, kým UltraSync nepovolíš vo firewalle.",
         ));
     }
     v
