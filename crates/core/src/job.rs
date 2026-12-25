@@ -34,7 +34,7 @@ pub fn no_window() -> u32 {
 }
 
 /// Makes Windows end all our child processes when this process ends for any
-/// reason, including a crash, so that no engine keeps gigabytes of memory.
+/// reason, including a crash.
 pub fn end_children_with_us() -> Result<()> {
     let group = Group::with(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
     // SAFETY: the pseudo handle of this process is always valid.
@@ -97,20 +97,5 @@ pub fn stay_awake_while(wanted: impl Fn() -> bool + Send + 'static) {
         // SAFETY: a plain Win32 call without pointers.
         unsafe { SetThreadExecutionState(flags) };
         std::thread::sleep(std::time::Duration::from_secs(5));
-    });
-}
-
-/// Keeps the PC from going to sleep by itself while this process runs. The
-/// screen may still turn off.
-pub fn stay_awake() {
-    // The request belongs to a thread, so it needs one that never ends.
-    std::thread::spawn(|| {
-        // SAFETY: a plain Win32 call without pointers.
-        if unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } == 0 {
-            eprintln!("cannot keep this PC awake");
-        }
-        loop {
-            std::thread::park();
-        }
     });
 }

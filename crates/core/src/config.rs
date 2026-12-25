@@ -2,7 +2,6 @@ use crate::identity::{Fingerprint, Identity};
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -22,20 +21,18 @@ pub struct Config {
     pub name: String,
     /// Port of the agent. Only paired devices complete a handshake on it.
     pub port: u16,
-    /// Port that is open only while `usync pair --listen` runs.
+    /// Port that is open only while pairing.
     pub pair_port: u16,
-    /// Programs that paired PCs may run here, by name. Empty by default.
-    pub programs: BTreeMap<String, PathBuf>,
-    /// Whether paired PCs may run any command here. Off by default.
-    pub commands: bool,
+    /// Whether this PC works for paired PCs: they may run any command here, and
+    /// it stays awake while UltraSync runs. Off by default.
+    #[serde(alias = "commands")]
+    pub helper: bool,
     /// Whether to share the clipboard with paired PCs. Off by default.
     pub clipboard: bool,
-    /// Whether paired PCs may send files into `inbox`.
-    pub receive: bool,
-    /// Whether this PC stays awake while UltraSync runs, so that others can use it.
-    pub awake: bool,
     /// Folder for received files, or none for `Downloads\\UltraSync`.
     pub inbox: Option<PathBuf>,
+    /// Last commands with their folders, newest first.
+    pub recent: Vec<(PathBuf, String)>,
 }
 
 impl Default for Config {
@@ -44,12 +41,10 @@ impl Default for Config {
             name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "pc".into()),
             port: DEFAULT_PORT,
             pair_port: DEFAULT_PAIR_PORT,
-            programs: BTreeMap::new(),
-            commands: false,
+            helper: false,
             clipboard: false,
-            receive: true,
-            awake: false,
             inbox: None,
+            recent: vec![],
         }
     }
 }

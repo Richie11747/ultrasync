@@ -2,7 +2,7 @@
 //! result waits in the project's workspace until it is fetched or dropped.
 use crate::{
     project::{Files, Stamps},
-    run::{busy, next, receive_back, send_back, send_output, Event, Running, Sent},
+    run::{busy, receive_back, send_back, send_output, Event, Running, Screen, Sent},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -20,10 +20,10 @@ use tokio::{
     time::timeout,
 };
 use usync_core::{
-    protocol::{OpenKind, Reply, Run, TaskInfo, TaskState, HEARTBEAT_LIMIT},
+    protocol::{OpenKind, Reply, TaskInfo, TaskState, HEARTBEAT_LIMIT},
     Home, Peer,
 };
-use usync_net::{client, frame, Stream};
+use usync_net::{client::Way, frame, Stream};
 
 /// A command that prints without end must not fill the disk.
 const MAX_LOG: u64 = 50_000_000;
@@ -53,7 +53,7 @@ fn now() -> u64 {
 /// Held while anything uses a workspace.
 pub(crate) fn lock(base: &Path) -> Result<fs::File> {
     let lock = fs::File::create(base.join("lock"))?;
-    ensure!(lock.try_lock().is_ok(), "another command is still running in this project there");
+    ensure!(lock.try_lock().is_ok(), "PROJECT_BUSY: another command is still running in this project there");
     Ok(lock)
 }
 
@@ -75,16 +75,15 @@ fn save(base: &Path, task: &Task) -> Result<()> {
 /// A new command would mix its changes with those of a waiting result.
 pub(crate) fn ensure_collected(base: &Path) -> Result<()> {
     if let Some(t) = load(base)? {
-        bail!("task {0} of this project has a result waiting; fetch it with `usync result {0}` or drop it with `usync cancel {0}`", t.id);
+        bail!("RESULT_WAITING: open UltraSync first, so that the result of `{}` comes back", t.line);
     }
     Ok(())
 }
 
-pub(crate) fn start(base: &Path, lock: fs::File, run: Run, files: Files, stamps: Stamps) -> Result<String> {
-    let mut id = [0; 4];
-    getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    let mut task = Task { id: id.clone(), line: run.line, get: run.get, files, stamps, started: now(), code: None };
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start(home: &Home, base: &Path, lock: fs::File, id: String, line: String, get: Vec<String>, files: Files, stamps: Stamps) -> Result<()> {
+    ensure!(id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && find(home, &id).is_err(), "bad task number");
+    let mut task = Task { id: id.clone(), line, get, files, stamps, started: now(), code: None };
     let mut log = fs::File::create(base.join("task.log"))?;
     let mut command = Running::start(&task.line, &base.join("files"))?;
     save(base, &task)?;
@@ -131,7 +130,7 @@ pub(crate) fn start(base: &Path, lock: fs::File, run: Run, files: Files, stamps:
         drop(lock);
         RUNNING.lock().unwrap().remove(&task.id);
     });
-    Ok(id)
+    Ok(())
 }
 
 fn forget(base: &Path) -> Result<()> {
@@ -157,7 +156,7 @@ fn all(home: &Home) -> Result<Vec<(PathBuf, Task)>> {
 }
 
 fn find(home: &Home, id: &str) -> Result<(PathBuf, Task)> {
-    all(home)?.into_iter().find(|(_, t)| t.id == id).with_context(|| format!("there is no task {id}, see `usync tasks`"))
+    all(home)?.into_iter().find(|(_, t)| t.id == id).with_context(|| format!("there is no task {id}"))
 }
 
 fn state(t: &Task) -> TaskState {
@@ -234,37 +233,31 @@ pub async fn result(home: &Home, s: &mut Stream, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn note(home: &Home, id: &str) -> Result<PathBuf> {
-    ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()), "{id:?} is not a task number");
-    Ok(home.path().join("tasks").join(format!("{id}.json")))
+/// Client side: the tasks on the other PC.
+pub async fn there(way: Way<'_>, peer: &Peer) -> Result<Vec<TaskInfo>> {
+    match way.open(peer, OpenKind::Tasks).await? {
+        (_, Reply::Tasks(t)) => Ok(t),
+        _ => bail!("unexpected reply"),
+    }
 }
 
-/// Client side: keeps what is needed to place the result later.
-pub(crate) fn remember(home: &Home, id: &str, sent: &Sent) -> Result<()> {
-    let path = note(home, id)?;
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(path, serde_json::to_vec(sent)?)?;
-    Ok(())
+/// Follows a task from its first output to the end and brings back its files.
+/// Returns the exit code, and whether the other PC knows that we have it all.
+pub async fn fetch(way: Way<'_>, peer: &Peer, id: &str, sent: &Sent, screen: &mut impl Screen) -> Result<(i32, bool)> {
+    let (mut s, _) = way.open(peer, OpenKind::Result { task: id.into() }).await?;
+    let code = receive_back(&mut s, sent, screen).await?;
+    let confirm = async {
+        s.write_u8(1).await?;
+        s.flush().await?;
+        // The other PC closes the connection when it has noted this.
+        let mut end = [0];
+        timeout(HEARTBEAT_LIMIT, s.read(&mut end)).await??;
+        anyhow::Ok(())
+    };
+    Ok((code, confirm.await.is_ok()))
 }
 
-/// Waits for a task and brings back its files. Returns its exit code.
-pub async fn fetch(home: &Home, peer: &Peer, id: &str) -> Result<i32> {
-    let path = note(home, id)?;
-    let sent: Sent = serde_json::from_slice(
-        &fs::read(&path).with_context(|| format!("task {id} was not started from this PC"))?,
-    )?;
-    let (mut s, _) = client::open(home, peer, OpenKind::Result { task: id.into() }).await?;
-    let code = receive_back(&mut s, &sent, &mut std::io::stdout()).await?;
-    s.write_u8(1).await?;
-    s.flush().await?;
-    // The agent closes the connection when it has noted this.
-    let _ = next(&mut s).await;
-    let _ = fs::remove_file(path);
-    Ok(code)
-}
-
-pub async fn drop_task(home: &Home, peer: &Peer, id: &str) -> Result<()> {
-    client::open(home, peer, OpenKind::Cancel { task: id.into() }).await?;
-    let _ = fs::remove_file(note(home, id)?);
-    Ok(())
+/// Ends a task, or drops the result of a finished one.
+pub async fn cancel_there(way: Way<'_>, peer: &Peer, id: &str) -> Result<()> {
+    way.open(peer, OpenKind::Cancel { task: id.into() }).await.map(drop)
 }

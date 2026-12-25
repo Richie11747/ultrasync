@@ -85,6 +85,10 @@ impl Links {
         let _ = self.handler.set(h);
     }
 
+    pub fn home(&self) -> &Home {
+        &self.home
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
     }
@@ -234,9 +238,8 @@ impl Links {
             name: c.name,
             app_version: env!("CARGO_PKG_VERSION").into(),
             system,
-            commands: c.commands,
+            helper: c.helper,
             clipboard: c.clipboard,
-            receive: c.receive,
             macs: macs(),
         })))
     }

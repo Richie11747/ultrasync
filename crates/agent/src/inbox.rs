@@ -33,10 +33,19 @@ const HISTORY: usize = 50;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
+    /// The other PC is off.
+    Waiting,
     Running,
     Done,
     Failed,
     Cancelled,
+}
+
+impl State {
+    /// Whether it is not finished yet.
+    fn open(self) -> bool {
+        matches!(self, Self::Waiting | Self::Running)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -160,7 +169,7 @@ impl Inbox {
 
     /// Removes finished transfers from the list, not the files.
     pub fn clear(&self) {
-        self.list.lock().unwrap().retain(|(t, _)| t.state == State::Running);
+        self.list.lock().unwrap().retain(|(t, _)| t.state.open());
     }
 
     fn begin(self: &Arc<Self>, peer: String, incoming: bool, name: String, files: u64, total: u64) -> Handle {
@@ -180,23 +189,41 @@ impl Inbox {
             started: clock::now_ms(),
         };
         let mut list = self.list.lock().unwrap();
-        if let (true, Some(i)) = (list.len() >= HISTORY, list.iter().position(|(t, _)| t.state != State::Running)) {
+        if let (true, Some(i)) = (list.len() >= HISTORY, list.iter().position(|(t, _)| !t.state.open())) {
             list.remove(i);
         }
         list.push((t, cancelled.clone()));
         Handle { inbox: self.clone(), id, cancelled }
     }
 
-    /// Sends files and folders in the background. The result shows in [`Inbox::list`].
+    /// Sends files and folders in the background, once the other PC is on. The result shows in [`Inbox::list`].
     pub fn send(self: &Arc<Self>, peer: Peer, paths: Vec<PathBuf>) -> Result<()> {
         let first = paths.first().and_then(|p| p.file_name()).context("nothing to send")?.to_string_lossy().into_owned();
         let name = if paths.len() > 1 { format!("{first} + {}", paths.len() - 1) } else { first };
         let me = self.clone();
         tokio::spawn(async move {
             let h = me.begin(peer.name.clone(), false, name.clone(), 0, 0);
-            let r = me.send_all(&h, &peer, name, paths).await;
+            let r = async {
+                me.wait(&h, &peer).await?;
+                me.send_all(&h, &peer, name, paths).await
+            }
+            .await;
             h.end(&r);
         });
+        Ok(())
+    }
+
+    async fn wait(&self, h: &Handle, peer: &Peer) -> Result<()> {
+        if self.links.online(peer.fingerprint) {
+            return Ok(());
+        }
+        h.update(|t| t.state = State::Waiting);
+        while !self.links.online(peer.fingerprint) {
+            h.progress(0)?;
+            ensure!(self.home.peers()?.iter().any(|p| p.fingerprint == peer.fingerprint), "no longer paired");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        h.update(|t| t.state = State::Running);
         Ok(())
     }
 
@@ -233,7 +260,6 @@ impl Inbox {
     /// Server side of `OpenKind::Files`.
     pub async fn serve(self: &Arc<Self>, s: &mut Stream, from: Fingerprint, name: String, count: u32, bytes: u64) -> Result<()> {
         let c = self.home.config()?;
-        ensure!(c.receive, "RECEIVE_OFF: {} does not accept files", c.name);
         let dir = c.inbox()?;
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         ensure!(free_space(&dir).is_none_or(|f| f > bytes.saturating_add(100 << 20)), "DISK_FULL: not enough space on {}", c.name);

@@ -3,8 +3,9 @@
 //! neither other PCs nor web pages in a browser can use it.
 use crate::{
     doctor,
-    jobs::{self, Jobs},
-    tools, update,
+    tasks::Tasks,
+    tools::{self, Shortcut},
+    update,
     window::Ask,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -19,8 +20,6 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
-    ffi::OsString,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
@@ -35,33 +34,20 @@ use usync_core::{
     clock,
     job::detached,
     lang,
-    protocol::{Mode, OpenKind, Power, Reply, TaskInfo},
+    protocol::{Mode, OpenKind, Power},
     Fingerprint, Peer,
 };
-use usync_jobs::program;
-use usync_net::probe;
+use usync_net::{client::Way, probe};
 use usync_sync::session::Deletes;
 
 const HTML: &str = include_str!("../ui/index.html");
 const JS: &str = include_str!("../ui/app.js");
 const CSS: &str = include_str!("../ui/style.css");
-/// Address of a running AI model, the default of `usync serve`.
-const AI: &str = "http://127.0.0.1:8080";
-
-/// Something that happened, for the list on the first page.
-#[derive(Clone, serde::Serialize)]
-struct Happened {
-    time: u64,
-    title: String,
-    counts: [u64; 3],
-}
-
 pub struct App {
     pub hub: Arc<Hub>,
-    jobs: Arc<Jobs>,
+    tasks: Arc<Tasks>,
     pairing: Pairing,
     key: String,
-    log: Mutex<VecDeque<Happened>>,
     firewall: AtomicBool,
     /// Why other PCs cannot connect here, if it is not the firewall.
     port_error: Mutex<Option<String>>,
@@ -72,25 +58,15 @@ impl App {
     pub fn new(hub: Arc<Hub>, ask: Ask) -> Result<Arc<Self>> {
         let mut b = [0; 32];
         getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-        let me = Arc::new(Self {
+        Ok(Arc::new(Self {
+            tasks: Tasks::new(hub.clone()),
             hub,
-            jobs: Default::default(),
             pairing: Default::default(),
             key: b.iter().map(|b| format!("{b:02x}")).collect(),
-            log: Default::default(),
             firewall: AtomicBool::new(firewall::allowed()),
             port_error: Default::default(),
             ask,
-        });
-        let weak = Arc::downgrade(&me);
-        me.hub.folders.on_report(Box::new(move |f, out| {
-            if let Some(me) = weak.upgrade() {
-                let mut log = me.log.lock().unwrap();
-                log.push_front(Happened { time: clock::now_ms(), title: f.name.clone(), counts: [out.pushed, out.pulled, out.deleted] });
-                log.truncate(50);
-            }
-        }));
-        Ok(me)
+        }))
     }
 
     pub fn key(&self) -> &str {
@@ -154,33 +130,24 @@ impl App {
             .map(|(who, o)| json!({ "id": o.folder, "name": o.name, "mode": o.mode, "files": o.files, "bytes": o.bytes, "peer": who }))
             .collect();
         let (step, found) = self.pairing.view();
-        let models: Vec<Value> = std::fs::read_dir(hub.home.path().join("models"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "gguf"))
-            .map(|e| json!({ "name": e.path().file_stem().map(|s| s.to_string_lossy().into_owned()), "size": e.metadata().map_or(0, |m| m.len()) }))
-            .collect();
+        let dropped = self.ask.dropped();
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "lang": lang::t("en", "sk"),
             "now": clock::now_ms(),
             "me": {
                 "name": c.name, "system": hub.links.system(), "firewall": self.firewall.load(Ordering::Relaxed),
-                "port_error": *self.port_error.lock().unwrap(), "autostart": tools::starts_with_windows(),
-                "clipboard": c.clipboard, "receive": c.receive, "awake": c.awake, "commands": c.commands, "inbox": c.inbox()?,
-                "ffmpeg": c.programs.contains_key("ffmpeg"), "has_ffmpeg": program::find("ffmpeg").is_ok(),
-                "has_runtime": usync_ai::engine::check_runtime().is_ok(),
+                "port_error": *self.port_error.lock().unwrap(), "autostart": Shortcut::Startup.exists(), "send_to": Shortcut::SendTo.exists(),
+                "clipboard": c.clipboard, "helper": c.helper, "inbox": c.inbox()?,
             },
             "peers": peers,
             "pairing": { "step": step, "found": found },
             "folders": hub.folders.views(),
             "offers": offers,
             "transfers": hub.inbox.list(),
-            "jobs": self.jobs.views(),
-            "models": models,
-            "log": *self.log.lock().unwrap(),
-            "dropped": self.ask.dropped(),
+            "tasks": self.tasks.views(),
+            "recent": c.recent,
+            "dropped": [dropped.0, dropped.1, dropped.1.iter().any(|p| p.is_dir())],
         }))
     }
 
@@ -188,10 +155,11 @@ impl App {
         self.hub.home.peers()?.into_iter().find(|p| p.fingerprint == id).context("no such PC")
     }
 
-    fn job(&self, kind: &str, title: impl Into<String>, args: &[&dyn AsRef<std::ffi::OsStr>]) -> Result<Value> {
-        let mut all: Vec<OsString> = vec!["--home".into(), self.hub.home.path().into()];
-        all.extend(args.iter().map(|a| a.as_ref().to_os_string()));
-        Ok(json!({ "id": self.jobs.start(kind, title.into(), all)? }))
+    /// The PC that gets files and commands: one that is on, if there are more.
+    fn first(&self) -> Result<Option<Peer>> {
+        let mut peers = self.hub.home.peers()?;
+        let i = peers.iter().position(|p| self.hub.links.online(p.fingerprint)).unwrap_or(0);
+        Ok((!peers.is_empty()).then(|| peers.swap_remove(i)))
     }
 
     async fn act(self: &Arc<Self>, a: Action) -> Result<Value> {
@@ -248,8 +216,17 @@ impl App {
             }
             FolderRestore { id, version } => return Ok(json!(hub.folders.restore(&id, &version)?)),
             Open { path } => open(&path)?,
-            OpenAi => browser(AI)?,
-            Send { peer, paths } => hub.inbox.send(self.peer(peer)?, paths)?,
+            Send { paths } => match self.first()? {
+                Some(p) => hub.inbox.send(p, paths)?,
+                None => bail!("NOT_PAIRED"),
+            },
+            SendHere { paths } => {
+                // From Explorer. Without a paired PC the window explains it.
+                if let Some(p) = self.first()? {
+                    hub.inbox.send(p, paths)?;
+                }
+                self.ask.show();
+            }
             TransferCancel { id } => hub.inbox.cancel(id),
             TransfersClear => hub.inbox.clear(),
             SetName { name } => {
@@ -258,18 +235,19 @@ impl App {
                 return set(&|c| c.name = name.clone());
             }
             SetClipboard { on } => return set(&|c| c.clipboard = on),
-            SetReceive { on } => return set(&|c| c.receive = on),
-            SetAwake { on } => return set(&|c| c.awake = on),
-            SetCommands { on } => return set(&|c| c.commands = on),
+            SetHelper { on } => {
+                set(&|c| c.helper = on)?;
+                if on {
+                    // A helper that is gone after a restart would be of little use.
+                    tokio::task::spawn_blocking(|| Shortcut::Startup.set(true)).await??;
+                }
+            }
             SetInbox { path } => {
                 ensure!(path.is_dir(), "choose a folder");
                 return set(&|c| c.inbox = Some(path.clone()));
             }
-            SetFfmpeg { on: true } => {
-                program::allow(&hub.home, "ffmpeg")?;
-            }
-            SetFfmpeg { on: false } => return set(&|c| drop(c.programs.remove("ffmpeg"))),
-            SetAutostart { on } => tokio::task::spawn_blocking(move || tools::autostart(on)).await??,
+            SetAutostart { on } => tokio::task::spawn_blocking(move || Shortcut::Startup.set(on)).await??,
+            SetSendTo { on } => tokio::task::spawn_blocking(move || Shortcut::SendTo.set(on)).await??,
             Firewall => {
                 let ok = tokio::task::spawn_blocking(tools::elevate_firewall).await??;
                 ensure!(ok, "FIREWALL_DECLINED");
@@ -282,66 +260,18 @@ impl App {
             Retry => hub.links.retry_now(),
             Bench { peer } => {
                 let p = self.peer(peer)?;
-                return Ok(json!(probe::measure_with(|k| hub.links.open(&p, k)).await?));
+                return Ok(json!(probe::measure(Way::Links(&hub.links), &p).await?));
             }
             Doctor => return Ok(json!(tokio::task::spawn_blocking(doctor::check).await??)),
-            Run { dir, command, background, auto } => {
-                ensure!(!command.trim().is_empty(), "NO_COMMAND");
-                let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"run", &"--dir", &dir];
-                if background {
-                    args.push(&"--background");
-                } else if auto {
-                    args.push(&"--auto");
-                }
-                args.extend([&"--" as &dyn AsRef<std::ffi::OsStr>, &command]);
-                return self.job("run", command.clone(), &args);
+            Run { dir, command } => {
+                let peer = self.first()?.context("NOT_PAIRED")?;
+                return Ok(json!(self.tasks.start(&peer, &dir, &command)?));
             }
-            Video { paths, quality } => {
-                ensure!(!paths.is_empty(), "NOTHING_TO_SEND");
-                let title = paths[0].file_name().unwrap_or(paths[0].as_os_str()).to_string_lossy().into_owned();
-                let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"video"];
-                if quality {
-                    args.push(&"--quality");
-                }
-                args.push(&"--");
-                args.extend(paths.iter().map(|p| p as &dyn AsRef<std::ffi::OsStr>));
-                return self.job("video", title, &args);
-            }
-            Pull { repo, file } => {
-                return self.job("pull", file.clone(), &[&"pull", &"--", &repo.trim(), &file]);
-            }
-            ModelFiles { repo } => {
-                let list = tokio::task::spawn_blocking(move || usync_ai::model::list(repo.trim())).await??;
-                return Ok(json!(list));
-            }
-            ModelDelete { name } => {
-                let p = hub.home.path().join("models").join(format!("{name}.gguf"));
-                ensure!(p.parent() == Some(&hub.home.path().join("models")) && !name.contains(['/', '\\', ':']), "bad name");
-                std::fs::remove_file(p)?;
-            }
-            Serve { model } => return self.job("serve", model.clone(), &[&"serve", &"--", &model]),
-            Install { what } => {
-                let id = match what.as_str() {
-                    "ffmpeg" => tools::FFMPEG,
-                    "runtime" => tools::RUNTIME,
-                    _ => bail!("unknown program"),
-                };
-                return self.job("install", id, &[&"install", &id]);
-            }
-            Update => return self.job("update", update::DONE, &[&"update"]),
-            Tasks { peer } => {
-                let (_, r) = hub.links.open(&self.peer(peer)?, OpenKind::Tasks).await?;
-                let Reply::Tasks(list) = r else { bail!("unexpected reply") };
-                let one = |t: TaskInfo| json!({ "id": t.id, "line": t.line, "state": t.state, "age": t.age });
-                return Ok(json!(list.into_iter().map(one).collect::<Vec<_>>()));
-            }
-            TaskResult { id } => return self.job("result", id.clone(), &[&"result", &"--", &id]),
-            TaskCancel { peer, id } => {
-                hub.links.open(&self.peer(peer)?, OpenKind::Cancel { task: id }).await?;
-            }
-            JobOutput { id } => return Ok(json!(self.jobs.output(id))),
-            JobStop { id } => self.jobs.stop(id),
-            JobForget { id } => self.jobs.forget(id),
+            TaskAgain { id } => return Ok(json!(self.tasks.again(&id)?)),
+            TaskStop { id } => self.tasks.stop(&id)?,
+            TaskForget { id } => self.tasks.forget(&id),
+            TaskOutput { id } => return Ok(json!(self.tasks.output(&id))),
+            Update => return Ok(json!(tokio::task::spawn_blocking(update::run).await??)),
         }
         Ok(Value::Null)
     }
@@ -353,8 +283,7 @@ impl App {
 
     /// Whether the PC should not fall asleep now.
     pub fn wants_awake(&self) -> bool {
-        self.hub.home.config().is_ok_and(|c| c.awake)
-            || self.jobs.views().iter().any(|j| j.state == jobs::State::Running)
+        self.hub.home.config().is_ok_and(|c| c.helper)
             || self.hub.inbox.list().iter().any(|t| t.state == usync_agent::inbox::State::Running)
             || self.hub.folders.views().iter().any(|f| f.progress.phase != usync_sync::transfer::Phase::Idle)
     }
@@ -419,38 +348,28 @@ enum Action {
     FolderVersions { id: String },
     FolderRestore { id: String, version: String },
     Open { path: PathBuf },
-    OpenAi,
-    Send { peer: Fingerprint, paths: Vec<PathBuf> },
+    Send { paths: Vec<PathBuf> },
+    SendHere { paths: Vec<PathBuf> },
     TransferCancel { id: u64 },
     TransfersClear,
     SetName { name: String },
     SetClipboard { on: bool },
-    SetReceive { on: bool },
-    SetAwake { on: bool },
-    SetCommands { on: bool },
+    SetHelper { on: bool },
     SetInbox { path: PathBuf },
-    SetFfmpeg { on: bool },
     SetAutostart { on: bool },
+    SetSendTo { on: bool },
     Firewall,
     PowerAct { peer: Fingerprint, action: Power },
     Wake { peer: Fingerprint },
     Retry,
     Bench { peer: Fingerprint },
     Doctor,
-    Run { dir: PathBuf, command: String, #[serde(default)] background: bool, #[serde(default)] auto: bool },
-    Video { paths: Vec<PathBuf>, #[serde(default)] quality: bool },
-    Pull { repo: String, file: String },
-    ModelFiles { repo: String },
-    ModelDelete { name: String },
-    Serve { model: String },
-    Install { what: String },
+    Run { dir: PathBuf, command: String },
+    TaskAgain { id: String },
+    TaskStop { id: String },
+    TaskForget { id: String },
+    TaskOutput { id: String },
     Update,
-    Tasks { peer: Fingerprint },
-    TaskResult { id: String },
-    TaskCancel { peer: Fingerprint, id: String },
-    JobOutput { id: u64 },
-    JobStop { id: u64 },
-    JobForget { id: u64 },
 }
 
 fn page(kind: &'static str, name: &str, body: &'static str) -> Response {

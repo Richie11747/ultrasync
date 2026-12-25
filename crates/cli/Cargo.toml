@@ -19,10 +19,7 @@ winresource = { version = "0.1", default-features = false }
 usync-app.workspace = true
 usync-core.workspace = true
 usync-net.workspace = true
-usync-ai.workspace = true
 usync-jobs.workspace = true
-usync-planner.workspace = true
-usync-agent.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true

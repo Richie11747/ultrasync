@@ -120,8 +120,8 @@ fn show(target: &EventLoopWindowTarget<Message>, context: &mut WebContext, url: 
     let icon = tao::window::Icon::from_resource(1, None).ok();
     let window = WindowBuilder::new()
         .with_title("UltraSync")
-        .with_inner_size(LogicalSize::new(1080.0, 740.0))
-        .with_min_inner_size(LogicalSize::new(720.0, 520.0))
+        .with_inner_size(LogicalSize::new(940.0, 800.0))
+        .with_min_inner_size(LogicalSize::new(560.0, 480.0))
         .with_window_icon(icon)
         .with_visible(false)
         .build(target)?;

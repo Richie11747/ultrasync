@@ -117,7 +117,7 @@ pub async fn initiate<F: Future<Output = Result<bool>>>(
     let id = home.identity()?;
     let tcp = timeout(client::CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
-        .context("no answer (is `usync pair --listen` running there?)")??;
+        .context("no answer (is UltraSync open there?)")??;
     let connector = tls::connector(&id, tls::Trust::AnyoneForPairing)?;
     let mut s = timeout(client::HANDSHAKE_TIMEOUT, connector.connect(tls::server_name(), tcp))
         .await

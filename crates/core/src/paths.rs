@@ -10,7 +10,7 @@ use windows_sys::{
     core::GUID,
     Win32::{
         System::Com::CoTaskMemFree,
-        UI::Shell::{FOLDERID_Downloads, FOLDERID_Profile, FOLDERID_Startup, SHGetKnownFolderPath},
+        UI::Shell::{FOLDERID_Downloads, FOLDERID_Profile, FOLDERID_SendTo, FOLDERID_Startup, SHGetKnownFolderPath},
     },
 };
 
@@ -66,6 +66,11 @@ pub fn startup() -> Option<PathBuf> {
     known(&FOLDERID_Startup)
 }
 
+/// What Explorer offers under "Send to".
+pub fn send_to() -> Option<PathBuf> {
+    known(&FOLDERID_SendTo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,7 +87,7 @@ mod tests {
 
     #[test]
     fn known_folders_exist() {
-        for p in [downloads(), profile(), startup()] {
+        for p in [downloads(), profile(), startup(), send_to()] {
             assert!(p.unwrap().is_absolute());
         }
     }

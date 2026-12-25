@@ -1,6 +1,6 @@
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 use usync_core::{protocol::{OpenKind, Reply}, Home, Peer};
-use usync_net::{client, probe};
+use usync_net::{client::{self, Way}, probe};
 
 struct Node {
     home: Home,
@@ -33,7 +33,7 @@ async fn paired_devices_talk_and_measure() {
     let Reply::Info { name, system, .. } = reply else { panic!("wrong reply") };
     assert_eq!(name, "B");
     assert!(system.ram_total > 0);
-    let link = probe::measure(&a.home, &b.peer).await.unwrap();
+    let link = probe::measure(Way::Direct(&a.home), &b.peer).await.unwrap();
     assert!(link.rtt_p50_ms > 0.0 && link.up_mbps > 0.0 && link.down_mbps > 0.0);
 }
 
@@ -67,77 +67,44 @@ async fn agent_survives_garbage_and_oversized_probe() {
     assert!(client::open(&a.home, &b.peer, OpenKind::Info).await.is_ok());
 }
 
-mod jobs {
-    use super::*;
-    use usync_jobs::{map, program};
-
-    /// Copies its input; exists on every Windows.
-    fn copy() -> Vec<String> {
-        ["/d", "/c", "copy", "/b", "{in}", "{out}"].map(String::from).to_vec()
-    }
-
-    fn inputs(dir: &std::path::Path, n: usize) -> Vec<map::Task> {
-        let files: Vec<_> = (0..n).map(|i| dir.join(format!("{i}.txt"))).collect();
-        for (i, f) in files.iter().enumerate() {
-            std::fs::write(f, vec![i as u8; 300_000]).unwrap();
-        }
-        map::tasks(&files, &dir.join("out"), "", "bin").unwrap()
-    }
-
-    fn check(tasks: &[map::Task]) {
-        for (i, t) in tasks.iter().enumerate() {
-            assert_eq!(std::fs::read(&t.output).unwrap(), vec![i as u8; 300_000]);
-        }
-        // No temporary files are left next to the results.
-        assert_eq!(std::fs::read_dir(tasks[0].output.parent().unwrap()).unwrap().count(), tasks.len());
-    }
-
-    #[tokio::test]
-    async fn both_pcs_do_the_work() {
-        let ((a, _ta), (b, _tb)) = (node("A").await, node("B").await);
-        b.home.save_peer(a.peer.clone()).unwrap();
-        program::allow(&b.home, "cmd").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let tasks = inputs(dir.path(), 30);
-        let s = map::run(&a.home, &[b.peer.clone()], "cmd", &copy(), &tasks).await.unwrap();
-        assert_eq!(s.local + s.remote, 30);
-        assert!(s.local > 0 && s.remote > 0, "{s:?}");
-        check(&tasks);
-    }
-
-    #[tokio::test]
-    async fn programs_are_refused_until_allowed_and_the_work_still_ends() {
-        let ((a, _ta), (b, _tb)) = (node("A").await, node("B").await);
-        b.home.save_peer(a.peer.clone()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let tasks = inputs(dir.path(), 5);
-        let s = map::run(&a.home, &[b.peer.clone()], "cmd", &copy(), &tasks).await.unwrap();
-        assert_eq!(s, map::Summary { local: 5, remote: 0 });
-        check(&tasks);
-    }
-
-    #[tokio::test]
-    async fn a_failing_program_is_reported() {
-        let (a, _ta) = node("A").await;
-        let dir = tempfile::tempdir().unwrap();
-        let tasks = inputs(dir.path(), 2);
-        let fail = ["/d", "/c", "exit", "3"].map(String::from);
-        let e = map::run(&a.home, &[], "cmd", &fail, &tasks).await.unwrap_err();
-        assert!(e.to_string().contains("2 of 2"), "{e:#}");
-    }
-}
-
 mod commands {
     use super::*;
     use std::fs;
     use usync_core::protocol::TaskState;
-    use usync_jobs::{parts, run, task};
+    use usync_jobs::{
+        run::{self, Note, Screen, Sent},
+        task,
+    };
+
+    struct Quiet;
+
+    impl Screen for Quiet {
+        fn output(&mut self, _: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn note(&mut self, _: Note) {}
+    }
+
+    async fn remote(a: &Node, b: &Node, dir: &std::path::Path, line: &str, get: &[String]) -> anyhow::Result<i32> {
+        let sent = run::prepare(dir, line, get).await?;
+        run::remote(Way::Direct(&a.home), &b.peer, &sent, &mut Quiet).await
+    }
+
+    async fn start(a: &Node, b: &Node, dir: &std::path::Path, id: &str, line: &str) -> Sent {
+        let sent = run::prepare(dir, line, &[]).await.unwrap();
+        run::start(Way::Direct(&a.home), &b.peer, &sent, id, &mut Quiet).await.unwrap();
+        sent
+    }
+
+    async fn fetch(a: &Node, b: &Node, id: &str, sent: &Sent) -> (i32, bool) {
+        task::fetch(Way::Direct(&a.home), &b.peer, id, sent, &mut Quiet).await.unwrap()
+    }
 
     async fn pair() -> (Node, Node, tempfile::TempDir) {
         let ((a, _), (b, _)) = (node("A").await, node("B").await);
         b.home.save_peer(a.peer.clone()).unwrap();
         let mut c = b.home.config().unwrap();
-        c.commands = true;
+        c.helper = true;
         b.home.save_config(&c).unwrap();
         (a, b, tempfile::tempdir().unwrap())
     }
@@ -151,10 +118,7 @@ mod commands {
         fs::write(p("gone.txt"), "x").unwrap();
         fs::write(p(".gitignore"), "*.bin\n").unwrap();
         fs::write(p("private.bin"), "x").unwrap();
-        let go = |line: &'static str, get: Vec<String>| {
-            let (home, peer, root) = (a.home.clone(), b.peer.clone(), d.path().to_path_buf());
-            async move { run::remote(&home, &peer, &root, line, &get).await.unwrap() }
-        };
+        let go = async |line: &str, get: Vec<String>| remote(&a, &b, d.path(), line, &get).await.unwrap();
         let line = "(if exist private.bin exit 9) & copy sub\\in.txt out.txt & echo two>sub\\in.txt & echo b>r.bin & exit 5";
         assert_eq!(go(line, vec!["r.bin".into()]).await, 5);
         assert_eq!(fs::read_to_string(p("out.txt")).unwrap(), "one");
@@ -175,7 +139,7 @@ mod commands {
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             fs::write(&f, "mine").unwrap();
         };
-        let cmd = run::remote(&a.home, &b.peer, d.path(), "ping -n 4 127.0.0.1 >nul & echo theirs>a.txt", &[]);
+        let cmd = remote(&a, &b, d.path(), "ping -n 4 127.0.0.1 >nul & echo theirs>a.txt", &[]);
         assert_eq!(tokio::join!(cmd, edit).0.unwrap(), 0);
         assert_eq!(fs::read_to_string(&f).unwrap(), "mine");
         assert_eq!(fs::read_to_string(d.path().join("a.txt.from-other-pc")).unwrap().trim(), "theirs");
@@ -184,14 +148,13 @@ mod commands {
     #[tokio::test]
     async fn refused_unless_allowed() {
         let (a, b, d) = pair().await;
-        b.home.save_config(&usync_core::Config { commands: false, ..b.home.config().unwrap() }).unwrap();
-        let e = run::remote(&a.home, &b.peer, d.path(), "echo x>x", &[]).await.unwrap_err();
-        assert!(e.downcast_ref::<run::NotStarted>().is_some() && format!("{e:#}").contains("not allowed"), "{e:#}");
+        b.home.save_config(&usync_core::Config { helper: false, ..b.home.config().unwrap() }).unwrap();
+        let e = remote(&a, &b, d.path(), "echo x>x", &[]).await.unwrap_err();
+        assert!(e.downcast_ref::<run::NotStarted>().is_some() && format!("{e:#}").contains("HELPER_OFF"), "{e:#}");
     }
 
     async fn state(a: &Node, b: &Node, id: &str) -> Option<TaskState> {
-        let (_, Reply::Tasks(t)) = client::open(&a.home, &b.peer, OpenKind::Tasks).await.unwrap() else { panic!() };
-        t.into_iter().find(|t| t.id == id).map(|t| t.state)
+        task::there(Way::Direct(&a.home), &b.peer).await.unwrap().into_iter().find(|t| t.id == id).map(|t| t.state)
     }
 
     #[tokio::test]
@@ -200,54 +163,40 @@ mod commands {
         let p = |n: &str| d.path().join(n);
         fs::write(p("in.txt"), "one").unwrap();
         let line = "echo hello & ping -n 3 127.0.0.1 >nul & echo two>in.txt & echo new>new.txt & exit 3";
-        let id = run::background(&a.home, &b.peer, d.path(), line, &[]).await.unwrap();
-        assert_eq!(state(&a, &b, &id).await, Some(TaskState::Running));
-        let busy = run::remote(&a.home, &b.peer, d.path(), "echo x", &[]).await.unwrap_err();
-        assert!(format!("{busy:#}").contains("still running"), "{busy:#}");
-        while state(&a, &b, &id).await == Some(TaskState::Running) {
+        let id = "0123456789abcdef";
+        let sent = start(&a, &b, d.path(), id, line).await;
+        assert_eq!(state(&a, &b, id).await, Some(TaskState::Running));
+        let busy = remote(&a, &b, d.path(), "echo x", &[]).await.unwrap_err();
+        assert!(format!("{busy:#}").contains("PROJECT_BUSY"), "{busy:#}");
+        while state(&a, &b, id).await == Some(TaskState::Running) {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        assert_eq!(state(&a, &b, &id).await, Some(TaskState::Finished { code: 3 }));
+        assert_eq!(state(&a, &b, id).await, Some(TaskState::Finished { code: 3 }));
         // A new command must not mix with the waiting result.
-        let e = run::remote(&a.home, &b.peer, d.path(), "echo x", &[]).await.unwrap_err();
-        assert!(format!("{e:#}").contains("usync result"), "{e:#}");
+        let e = remote(&a, &b, d.path(), "echo x", &[]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("RESULT_WAITING"), "{e:#}");
         // Edited here after the start, so both versions are kept.
         fs::write(p("in.txt"), "mine").unwrap();
-        assert_eq!(task::fetch(&a.home, &b.peer, &id).await.unwrap(), 3);
+        assert_eq!(fetch(&a, &b, id, &sent).await, (3, true));
         assert_eq!(fs::read_to_string(p("new.txt")).unwrap().trim(), "new");
         assert_eq!(fs::read_to_string(p("in.txt")).unwrap(), "mine");
         assert_eq!(fs::read_to_string(p("in.txt.from-other-pc")).unwrap().trim(), "two");
-        assert_eq!(state(&a, &b, &id).await, None);
-        assert_eq!(run::remote(&a.home, &b.peer, d.path(), "exit 0", &[]).await.unwrap(), 0);
+        assert_eq!(state(&a, &b, id).await, None);
+        assert_eq!(remote(&a, &b, d.path(), "exit 0", &[]).await.unwrap(), 0);
     }
 
     #[tokio::test]
     async fn a_background_task_can_be_cancelled_and_followed() {
         let (a, b, d) = pair().await;
-        let id = run::background(&a.home, &b.peer, d.path(), "ping -n 60 127.0.0.1", &[]).await.unwrap();
-        let start = std::time::Instant::now();
-        task::drop_task(&a.home, &b.peer, &id).await.unwrap();
-        assert!(start.elapsed().as_secs() < 8);
-        assert_eq!(state(&a, &b, &id).await, None);
+        let id = "0123456789abcdef";
+        start(&a, &b, d.path(), id, "ping -n 60 127.0.0.1").await;
+        let begin = std::time::Instant::now();
+        task::cancel_there(Way::Direct(&a.home), &b.peer, id).await.unwrap();
+        assert!(begin.elapsed().as_secs() < 8);
+        assert_eq!(state(&a, &b, id).await, None);
         // Fetching at once follows the task to its end.
-        let id = run::background(&a.home, &b.peer, d.path(), "ping -n 3 127.0.0.1 >nul & echo x>y.txt", &[]).await.unwrap();
-        assert_eq!(task::fetch(&a.home, &b.peer, &id).await.unwrap(), 0);
+        let sent = start(&a, &b, d.path(), id, "ping -n 3 127.0.0.1 >nul & echo x>y.txt").await;
+        assert_eq!(fetch(&a, &b, id, &sent).await, (0, true));
         assert!(d.path().join("y.txt").exists());
-    }
-
-    #[tokio::test]
-    async fn parts_are_shared_and_survive_a_missing_pc() {
-        let (a, b, d) = pair().await;
-        let line = "echo {part}of{parts}>p{part}.txt & ping -n 2 127.0.0.1 >nul";
-        assert_eq!(parts::run(&a.home, Some(&b.peer), d.path(), line, 6, &[]).await.unwrap(), 0);
-        for i in 1..=6 {
-            assert_eq!(fs::read_to_string(d.path().join(format!("p{i}.txt"))).unwrap().trim(), format!("{i}of6"));
-        }
-        let fail = "if {part}==2 (exit 4) else (exit 0)";
-        assert_eq!(parts::run(&a.home, Some(&b.peer), d.path(), fail, 3, &[]).await.unwrap(), 1);
-        // Not allowed there any more, so everything runs here.
-        b.home.save_config(&usync_core::Config { commands: false, ..b.home.config().unwrap() }).unwrap();
-        assert_eq!(parts::run(&a.home, Some(&b.peer), d.path(), "echo x>q{part}.txt", 3, &[]).await.unwrap(), 0);
-        assert!(d.path().join("q3.txt").exists());
     }
 }

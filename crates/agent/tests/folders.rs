@@ -272,10 +272,23 @@ async fn files_and_folders_can_be_sent() {
     let names: Vec<_> = tree(&inbox).into_keys().collect();
     assert_eq!(names, ["photos (2)/", "photos (2)/1.jpg", "photos (2)/sub/", "photos (2)/sub/2.jpg", "photos/", "photos/1.jpg", "photos/sub/", "photos/sub/2.jpg"]);
 
-    b.hub.home.change_config(|c| c.receive = false).unwrap();
-    a.hub.inbox.send(b.peer.clone(), photos()).unwrap();
-    until("refusal", || state(&a, 0) == Some(State::Failed)).await;
-    assert!(a.hub.inbox.list()[0].error.as_ref().unwrap().contains("RECEIVE_OFF"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_wait_for_a_pc_that_is_off() {
+    let (a, b) = (Pc::new("A").await, Pc::new("B").await);
+    a.write("a.txt", "1");
+    let file = || vec![a.root().join("a.txt")];
+    // B does not know A yet, which looks like a PC that is off.
+    a.hub.home.save_peer(b.peer.clone()).unwrap();
+    a.hub.inbox.send(b.peer.clone(), file()).unwrap();
+    a.hub.inbox.send(b.peer.clone(), file()).unwrap();
+    until("waiting", || a.hub.inbox.list().iter().filter(|t| t.state == State::Waiting).count() == 2).await;
+    a.hub.inbox.cancel(a.hub.inbox.list()[0].id);
+    until("cancelled", || a.hub.inbox.list()[0].state == State::Cancelled).await;
+    b.hub.home.save_peer(a.peer.clone()).unwrap();
+    until("sent", || a.hub.inbox.list()[1].state == State::Done).await;
+    assert_eq!(tree(&b.dir.path().join("inbox")).into_keys().collect::<Vec<_>>(), ["a.txt"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -316,7 +329,7 @@ async fn power_needs_permission() {
     b.hub.home.save_peer(a.peer.clone()).unwrap();
     let kind = OpenKind::Power(usync_core::protocol::Power::Sleep);
     let e = usync_net::client::open(&a.hub.home, &b.peer, kind).await.unwrap_err();
-    assert!(e.to_string().contains("COMMANDS_OFF"), "{e:#}");
+    assert!(e.to_string().contains("HELPER_OFF"), "{e:#}");
 }
 
 /// Random edits, deletions and moves on both PCs at once. In the end both must

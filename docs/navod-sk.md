@@ -3,14 +3,10 @@
 Rovnaký program beží na oboch PC. Netreba účet ani cloud, počítače sa spájajú
 priamo cez domácu sieť.
 
-## 1. Čo potrebuješ
+## 1. Otvor program na oboch PC
 
-- Na oboch PC 64-bitový Windows 10 (verzia 1803 alebo novšia) alebo Windows 11.
-  Zistíš to cez `Win + R` a `winver`. Na Windows 7 a 8 program nepôjde.
-- Oba PC v tej istej sieti. Najlepší je kábel Cat5e do toho istého routera. Wi-Fi
-  stačí, ale nie sieť pre hostí.
-
-## 2. Otvor program na oboch PC
+Potrebuješ 64-bitový Windows 10 (verzia 1803 alebo novšia) alebo Windows 11 a oba
+PC v tej istej sieti. Najlepší je kábel do toho istého routera.
 
 1. Vytvor priečinok `C:\usync` a stiahni doň `UltraSync.exe` z
    [Releases](https://github.com/Richie11747/ultrasync/releases). Potom ho už
@@ -19,7 +15,7 @@ priamo cez domácu sieť.
    *Ďalšie informácie* → *Napriek tomu spustiť*.
 3. Klikni na **Povoliť** a v otázke Windowsu potvrď **Áno**.
 
-## 3. Spoj ich (iba raz)
+## 2. Spoj ich (iba raz)
 
 1. Na jednom PC počkaj, kým sa objaví druhý, a klikni na **Spojiť**.
 2. Na oboch sa ukáže 6-miestny kód. Ak je rovnaký, na oboch klikni na **Kódy sú
@@ -28,43 +24,39 @@ priamo cez domácu sieť.
 Keď sa PC nenájde, na druhom spusti `ipconfig`, pozri *IPv4* a túto adresu zadaj
 pod **Nenašiel sa?**.
 
-## 4. Čo zapnúť v Nastaveniach
+## 3. Zapni pomocníka
 
-- **Spúšťať s Windowsom** na oboch PC, aby sa spájali samy.
-- **Neuspávať tento PC** na tom, ktorý má byť stále dostupný.
-- **Spúšťať príkazy zo spárovaných PC** na tom, ktorý má pomáhať. Druhý PC tým
-  získa plnú kontrolu nad tvojím účtom, preto iba medzi vlastnými počítačmi.
+Na PC, ktorý má pracovať za ten druhý, otvor **Nastavenia** a zapni **Tento PC
+pomáha**. Druhý PC tým získa plnú kontrolu nad tvojím účtom, preto to zapínaj iba
+medzi vlastnými počítačmi.
 
-Keď okno zavrieš, UltraSync beží ďalej ako ikona pri hodinách.
+Na hlavnom PC stačí zapnúť **Spúšťať s Windowsom**. Keď okno zavrieš, UltraSync
+beží ďalej ako ikona pri hodinách.
 
 ## Čo to vie
 
-**Priečinky.** Vyber priečinok na jednom PC a na druhom potvrď, kam ho dať.
-Odvtedy je na oboch rovnaký. Dá sa zvoliť aj jednosmerná záloha.
+**Poslať súbory.** Pretiahni ich do okna. Alebo v Nastaveniach zapni **Posielať
+pravým tlačidlom** a v Prieskumníkovi použi *Odoslať* → *Druhý PC*.
 
-- Ak ten istý súbor zmeníš na oboch PC, ostanú obe verzie. Staršia dostane do
-  názvu meno PC a čas.
-- Zmazané a prepísané súbory ostanú 30 dní. Vrátiš ich cez **Možnosti** →
-  **Staré verzie**.
+**Spoločné priečinky.** Vyber priečinok a na druhom PC potvrď, kam ho dať. Odvtedy
+je na oboch rovnaký. Dá sa zvoliť aj jednosmerná záloha.
+
+- Ak ten istý súbor zmeníš na oboch PC, ostanú obe verzie.
+- Zmazané a prepísané súbory vrátiš do 30 dní: **Možnosti** → **Ukázať prepísané a
+  zmazané súbory**.
 - Keď naraz zmizne veľa súborov, program sa najprv opýta.
 - Nezdieľaj priečinok, ktorý už synchronizuje OneDrive alebo podobný program.
 - Program je nový. Dôležité súbory maj zálohované aj inde.
 
-**Súbory.** Pretiahni ich do okna a zvoľ **Poslať**. Na druhom PC sa objavia v
-priečinku pre prijaté súbory.
+**Spustiť na druhom PC.** Vyber priečinok projektu a napíš príkaz, napríklad
+`npm test`. Beží na druhom PC a zmenené súbory sa vrátia samy. Tento PC môžeš
+medzitým vypnúť. Potrebné nástroje, napríklad Node.js, musia byť aj tam.
 
-**Schránka.** Zapni ju v časti **Súbory** na oboch PC. Text alebo obrázok
-skopíruješ na jednom a vložíš na druhom. Súbory sa cez schránku zatiaľ neprenášajú.
+**Druhý PC je vypnutý?** Súbory aj príkazy počkajú a odídu, len čo sa zapne. Súbory
+čakajú, kým je UltraSync otvorený, príkazy aj po reštarte.
 
-**Úlohy.** Príkaz, napríklad `npm test`, beží na druhom PC v kópii projektu a
-zmenené súbory sa vrátia. Potrebné nástroje, napríklad Node.js, musia byť
-nainštalované aj tam. Úloha na pozadí beží ďalej, aj keď tento PC vypneš.
-
-**Videá.** Premena na MP4, o ktorú sa podelia oba PC. Na druhom musí byť v
-Nastaveniach zapnuté **Premieňať tu videá**.
-
-**AI.** Stiahni model a klikni na **Spustiť**. Ak sa nezmestí na jeden PC, rozdelí
-sa na oba. Pridáva to **pamäť, nie rýchlosť**.
+**Schránka.** Zapni ju v Nastaveniach na oboch PC. Text alebo obrázok skopíruješ na
+jednom a vložíš na druhom.
 
 **Napájanie.** Druhý PC sa dá uspať, reštartovať, vypnúť a zobudiť. Na zobudenie
 musí mať v BIOS-e zapnuté *Wake on LAN* a byť pripojený káblom.

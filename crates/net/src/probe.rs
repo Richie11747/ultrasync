@@ -1,15 +1,12 @@
 //! Measuring the encrypted link, i.e. what an application really gets.
-use crate::{client, Stream};
+use crate::client::Way;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::{
-    future::Future,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use usync_core::{
-    protocol::{OpenKind, Reply, MAX_PROBE_BYTES},
-    Home, Peer,
+    protocol::{OpenKind, MAX_PROBE_BYTES},
+    Peer,
 };
 
 pub const ECHO_SIZE: usize = 64;
@@ -23,26 +20,18 @@ pub struct Link {
     pub down_mbps: f64,
 }
 
-pub async fn measure(home: &Home, peer: &Peer) -> Result<Link> {
-    measure_with(|k| client::open(home, peer, k)).await
-}
-
-/// Measures over connections that `open` makes.
-pub async fn measure_with<F>(open: impl Fn(OpenKind) -> F) -> Result<Link>
-where
-    F: Future<Output = Result<(Stream, Reply)>>,
-{
-    let (rtt_p50_ms, rtt_p99_ms) = rtt(&open, 300).await?;
+pub async fn measure(way: Way<'_>, peer: &Peer) -> Result<Link> {
+    let (rtt_p50_ms, rtt_p99_ms) = rtt(way, peer, 300).await?;
     Ok(Link {
         rtt_p50_ms,
         rtt_p99_ms,
-        up_mbps: throughput(&open, true).await?,
-        down_mbps: throughput(&open, false).await?,
+        up_mbps: throughput(way, peer, true).await?,
+        down_mbps: throughput(way, peer, false).await?,
     })
 }
 
-async fn rtt<F: Future<Output = Result<(Stream, Reply)>>>(open: &impl Fn(OpenKind) -> F, count: usize) -> Result<(f64, f64)> {
-    let (mut s, _) = open(OpenKind::Echo).await?;
+async fn rtt(way: Way<'_>, peer: &Peer, count: usize) -> Result<(f64, f64)> {
+    let (mut s, _) = way.open(peer, OpenKind::Echo).await?;
     let mut buf = [7u8; ECHO_SIZE];
     let mut ms = Vec::with_capacity(count);
     for _ in 0..count {
@@ -57,15 +46,15 @@ async fn rtt<F: Future<Output = Result<(Stream, Reply)>>>(open: &impl Fn(OpenKin
 }
 
 /// A short run estimates the speed, then a run of about two seconds measures it.
-async fn throughput<F: Future<Output = Result<(Stream, Reply)>>>(open: &impl Fn(OpenKind) -> F, up: bool) -> Result<f64> {
-    let first = transfer(open, up, 4 << 20).await?;
+async fn throughput(way: Way<'_>, peer: &Peer, up: bool) -> Result<f64> {
+    let first = transfer(way, peer, up, 4 << 20).await?;
     let bytes = (first * 1e6 / 8.0 * 2.0) as u64;
-    transfer(open, up, bytes.clamp(4 << 20, MAX_PROBE_BYTES)).await
+    transfer(way, peer, up, bytes.clamp(4 << 20, MAX_PROBE_BYTES)).await
 }
 
-async fn transfer<F: Future<Output = Result<(Stream, Reply)>>>(open: &impl Fn(OpenKind) -> F, up: bool, bytes: u64) -> Result<f64> {
+async fn transfer(way: Way<'_>, peer: &Peer, up: bool, bytes: u64) -> Result<f64> {
     let kind = if up { OpenKind::Upload { bytes } } else { OpenKind::Download { bytes } };
-    let (mut s, _) = open(kind).await?;
+    let (mut s, _) = way.open(peer, kind).await?;
     let t = Instant::now();
     if up {
         send(&mut s, bytes).await?;

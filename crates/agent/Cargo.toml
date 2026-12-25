@@ -7,12 +7,10 @@ license.workspace = true
 [dependencies]
 usync-core.workspace = true
 usync-net.workspace = true
-usync-ai.workspace = true
 usync-jobs.workspace = true
 usync-sync.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
-getrandom.workspace = true
 lz4_flex.workspace = true
 serde.workspace = true
 tempfile.workspace = true

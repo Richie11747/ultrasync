@@ -2,12 +2,10 @@
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{fs, path::Path};
-use usync_ai::download::{get_text, verified};
+use crate::download::{get_text, verified};
 
 const REPO: &str = "Richie11747/ultrasync";
 const PROGRAMS: [&str; 2] = ["UltraSync.exe", "usync.exe"];
-/// The window looks for this text.
-pub const DONE: &str = "Updated to";
 
 #[derive(Deserialize)]
 struct Release {
@@ -19,17 +17,16 @@ fn version(s: &str) -> Option<[u32; 3]> {
     v.try_into().ok()
 }
 
-pub fn run() -> Result<()> {
+/// Returns the new version, or `None` if this is the newest one. Blocking.
+pub fn run() -> Result<Option<String>> {
     // "latest" would leave out pre-releases, and so far there is nothing else.
     let list: Vec<Release> = serde_json::from_str(&get_text(&format!("https://api.github.com/repos/{REPO}/releases?per_page=20"))?)?;
     let current = version(env!("CARGO_PKG_VERSION")).context("own version")?;
     let newest = list.iter().filter_map(|r| Some((version(&r.tag_name)?, &r.tag_name))).max().context("no release found")?;
     if newest.0 <= current {
-        println!("UltraSync {} is the newest version.", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(None);
     }
     let tag = newest.1;
-    println!("Updating {} to {tag}...", env!("CARGO_PKG_VERSION"));
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let sums = get_text(&format!("{base}/SHA256SUMS.txt"))?;
     let hash = |file: &str| {
@@ -52,8 +49,7 @@ pub fn run() -> Result<()> {
     for (file, new) in ready {
         swap(file, &new)?;
     }
-    println!("{DONE} {tag}. Now restart UltraSync, and update the other PC too.");
-    Ok(())
+    Ok(Some(tag.clone()))
 }
 
 /// Windows cannot overwrite a running program, but it can rename it.

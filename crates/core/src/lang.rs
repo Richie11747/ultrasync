@@ -1,5 +1,4 @@
-//! Slovak texts for what people see in the menu and the setup. Everything else
-//! is in English.
+//! Slovak texts for what people see. The command line is in English.
 use std::sync::LazyLock;
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
@@ -20,9 +19,4 @@ pub fn t(english: &'static str, slovak: &'static str) -> &'static str {
     } else {
         english
     }
-}
-
-/// Answers to a yes/no question, in both languages.
-pub fn is_yes(answer: &str) -> bool {
-    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "a" | "ano" | "áno")
 }

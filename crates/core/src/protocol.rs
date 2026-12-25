@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
 pub const MAX_FRAME: u32 = 64 * 1024;
@@ -33,15 +33,6 @@ pub enum OpenKind {
     Upload { bytes: u64 },
     /// The server sends this many bytes.
     Download { bytes: u64 },
-    /// Start an AI worker. It lives as long as this connection, on which both
-    /// sides send one heartbeat byte every [`HEARTBEAT`].
-    Worker { engine: String },
-    /// Raw bytes to and from a running worker.
-    Tunnel { worker: u64 },
-    /// Run a program on one file. After `Ok` the client sends the input. The
-    /// server sends `Running` every [`HEARTBEAT`], then `Done` and the output,
-    /// or `Failed`.
-    Job(Job),
     /// Run a command line in a copy of a project. After `Ok` the client sends
     /// a [`FileInfo`] per file, the server answers with `Need` until an empty
     /// one, and the client sends the content of those files. Then come `Output`
@@ -103,9 +94,8 @@ pub struct Stats {
     pub app_version: String,
     pub system: SystemInfo,
     /// Whether the other PC may run commands here.
-    pub commands: bool,
+    pub helper: bool,
     pub clipboard: bool,
-    pub receive: bool,
     /// Addresses of the network cards, for waking this PC up.
     pub macs: Vec<[u8; 6]>,
 }
@@ -178,8 +168,9 @@ pub struct Run {
     pub files: u32,
     /// Files or folders to send back even if they are ignored.
     pub get: Vec<String>,
-    /// Answer with `Task` once the files are there, and go on without the client.
-    pub background: bool,
+    /// Number for a task that goes on without the client. The answer is then
+    /// `Ok` once the files are there and it runs.
+    pub task: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,32 +182,16 @@ pub struct FileInfo {
     pub hash: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Job {
-    /// Name of a program the other PC has allowed.
-    pub program: String,
-    /// `{in}` and `{out}` stand for the files. The single argument
-    /// `{fast-h264}` lets the PC choose its fastest way to convert a video.
-    pub args: Vec<String>,
-    pub input_bytes: u64,
-    pub input_ext: String,
-    pub output_ext: String,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
     Ok,
     Info { name: String, app_version: String, system: SystemInfo },
-    Worker { id: u64 },
     Running,
-    Done { bytes: u64 },
-    Failed(String),
     /// Numbers of files in the order the client listed them.
     Need(Vec<u32>),
     Output { bytes: u64 },
     Exit { code: i32 },
     File(FileInfo),
-    Task { id: String },
     Tasks(Vec<TaskInfo>),
     Error(String),
 }

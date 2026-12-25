@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -104,14 +104,12 @@ pub struct View {
     pub bytes: u64,
 }
 
-type Report = Box<dyn Fn(&Folder, &Outcome) + Send + Sync>;
 
 pub struct Engine {
     home: Home,
     links: Arc<Links>,
     entries: Mutex<BTreeMap<String, Arc<Entry>>>,
     offers: Mutex<Vec<(Fingerprint, Offer)>>,
-    report: OnceLock<Report>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -128,16 +126,11 @@ impl Engine {
     pub fn new(home: Home, links: Arc<Links>) -> Result<Arc<Self>> {
         let folders: Vec<Folder> = read_json(&home.path().join("folders.json"))?.unwrap_or_default();
         std::fs::create_dir_all(home.path().join("sync"))?;
-        let me = Self { home, links, entries: Default::default(), offers: Default::default(), report: OnceLock::new() };
+        let me = Self { home, links, entries: Default::default(), offers: Default::default() };
         for f in folders.into_iter().filter(|f| valid_id(&f.id)) {
             me.insert(f)?;
         }
         Ok(Arc::new(me))
-    }
-
-    /// Called after every session that changed something.
-    pub fn on_report(&self, r: Report) {
-        let _ = self.report.set(r);
     }
 
     fn state_file(&self, id: &str) -> PathBuf {
@@ -595,14 +588,14 @@ impl Engine {
         if again.is_err() {
             e.force.store(force, Ordering::Relaxed);
         }
-        Ok(self.finish(e, f, again?))
+        Ok(self.finish(e, again?))
     }
 
     fn peer(&self, who: Fingerprint) -> Result<Peer> {
         self.home.peers()?.into_iter().find(|p| p.fingerprint == who).context("that PC is no longer paired")
     }
 
-    fn finish(&self, e: &Entry, f: &Folder, out: Outcome) -> bool {
+    fn finish(&self, e: &Entry, out: Outcome) -> bool {
         self.count(e);
         let mut s = e.status.lock().unwrap();
         s.last = Some(clock::now_ms());
@@ -612,9 +605,6 @@ impl Engine {
         let more = s.conflicts.len().saturating_sub(100);
         s.conflicts.drain(..more);
         let again = out.again || !out.problems.is_empty();
-        if let Some(r) = self.report.get().filter(|_| out.pushed + out.pulled + out.deleted > 0 || !out.conflicts.is_empty()) {
-            r(f, &out);
-        }
         s.problems = out.problems;
         again
     }
@@ -639,7 +629,7 @@ impl Engine {
         drop(guard);
         match result {
             Ok(out) => {
-                self.finish(&e, &f, out);
+                self.finish(&e, out);
             }
             Err(err) => {
                 let _ = write(s, &Msg::Fail(format!("{err:#}"))).await;

@@ -3144,17 +3144,15 @@ dependencies = [
 
 [[package]]
 name = "usync-agent"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "blake3",
- "getrandom 0.3.4",
  "lz4_flex",
  "serde",
  "tempfile",
  "tokio",
  "tokio-rustls",
- "usync-ai",
  "usync-core",
  "usync-jobs",
  "usync-net",
@@ -3163,22 +3161,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "usync-ai"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "usync-core",
- "usync-planner",
-]
-
-[[package]]
 name = "usync-app"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3187,12 +3171,12 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tao",
  "tempfile",
  "tokio",
  "tray-icon",
  "usync-agent",
- "usync-ai",
  "usync-core",
  "usync-jobs",
  "usync-net",
@@ -3203,25 +3187,22 @@ dependencies = [
 
 [[package]]
 name = "usync-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
  "tokio",
- "usync-agent",
- "usync-ai",
  "usync-app",
  "usync-core",
  "usync-jobs",
  "usync-net",
- "usync-planner",
  "windows-sys 0.61.2",
  "winresource",
 ]
 
 [[package]]
 name = "usync-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3235,11 +3216,10 @@ dependencies = [
 
 [[package]]
 name = "usync-jobs"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "blake3",
- "getrandom 0.3.4",
  "ignore",
  "serde",
  "serde_json",
@@ -3251,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "usync-net"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3267,12 +3247,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "usync-planner"
-version = "0.6.0"
-
-[[package]]
 name = "usync-sync"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "blake3",

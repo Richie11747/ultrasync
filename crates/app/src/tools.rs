@@ -1,20 +1,16 @@
-//! Changes to this PC that the user asks for: firewall, start with Windows,
-//! programs that some functions need.
+//! Changes to this PC that the user asks for: firewall and shortcuts.
 use anyhow::{ensure, Context, Result};
-use std::{path::Path, process::ExitStatus};
+use std::{ffi::OsStr, path::{Path, PathBuf}, process::ExitStatus};
 use usync_core::{job::command, lang::t, paths};
 
 const FIREWALL: &str = include_str!("../../../scripts/allow-firewall.ps1");
-/// Packages in winget.
-pub const RUNTIME: &str = "Microsoft.VCRedist.2015+.x64";
-pub const FFMPEG: &str = "Gyan.FFmpeg";
-const SHORTCUT: &str = "usync.lnk";
 
-fn powershell(script: &str) -> Result<ExitStatus> {
+fn powershell(script: &str, env: &[(&str, &OsStr)]) -> Result<ExitStatus> {
     command("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-        // Passed as a variable, so that no path can break the quoting.
+        // Passed as variables, so that no path can break the quoting.
         .env("USYNC_EXE", std::env::current_exe()?)
+        .envs(env.iter().copied())
         .status()
         .context("starting PowerShell")
 }
@@ -25,6 +21,7 @@ pub fn elevate_firewall() -> Result<bool> {
         "try { $p = Start-Process -FilePath $env:USYNC_EXE -ArgumentList 'firewall' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop }
         catch { exit 1 }
         exit $p.ExitCode",
+        &[],
     )?;
     Ok(status.success())
 }
@@ -35,42 +32,53 @@ pub fn firewall() -> Result<()> {
     let both = ["UltraSync.exe", "usync.exe"].map(|n| exe.with_file_name(n));
     let list: Vec<_> = both.iter().map(|p| p.as_path()).filter(|p| p.exists() && *p != exe).chain([exe.as_path()]).collect();
     let quoted: Vec<_> = list.iter().map(|p: &&Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"))).collect();
-    let status = powershell(&format!("& {{\n{FIREWALL}\n}} -Usync {}", quoted.join(",")))?;
+    let status = powershell(&format!("& {{\n{FIREWALL}\n}} -Usync {}", quoted.join(",")), &[])?;
     ensure!(status.success(), "the firewall rule was not created; run this as administrator");
     Ok(())
 }
 
-/// A shortcut in the Startup folder, which users can see and delete.
-pub fn autostart(on: bool) -> Result<()> {
-    let status = powershell(if on {
-        "$ErrorActionPreference = 'Stop'
-        $l = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Startup')) 'usync.lnk'))
-        $l.TargetPath = $env:USYNC_EXE
-        if ($env:USYNC_EXE -like '*UltraSync.exe') { $l.Arguments = 'app --hidden' } else { $l.Arguments = 'agent'; $l.WindowStyle = 7 }
-        $l.Save()"
-    } else {
-        "$ErrorActionPreference = 'Stop'
-        $l = Join-Path ([Environment]::GetFolderPath('Startup')) 'usync.lnk'
-        if (Test-Path -LiteralPath $l) { Remove-Item -LiteralPath $l }"
-    })?;
-    ensure!(status.success(), "changing the Startup folder failed");
-    Ok(())
+/// Shortcuts to this program, which users can see and delete.
+#[derive(Clone, Copy)]
+pub enum Shortcut {
+    /// Starts it with Windows.
+    Startup,
+    /// "Send to" in the menu of files in Explorer.
+    SendTo,
 }
 
-pub fn starts_with_windows() -> bool {
-    paths::startup().is_some_and(|d| d.join(SHORTCUT).exists())
-}
+impl Shortcut {
+    fn path(self) -> Option<PathBuf> {
+        Some(match self {
+            Self::Startup => paths::startup()?.join("usync.lnk"),
+            Self::SendTo => paths::send_to()?.join(t("Other PC (UltraSync).lnk", "Druhý PC (UltraSync).lnk")),
+        })
+    }
 
-/// Installs a package with winget. The caller has asked the user.
-pub fn install(id: &str) -> Result<()> {
-    let status = command("winget.exe")
-        .args(["install", "--exact", "--id", id, "--source", "winget"])
-        .args(["--accept-source-agreements", "--accept-package-agreements", "--disable-interactivity"])
-        .status()
-        .context(t(
-            "winget is missing. Install \"App Installer\" from the Microsoft Store and repeat this step",
-            "Chýba winget. Nainštaluj \"Inštalátor aplikácií\" (App Installer) z Microsoft Store a krok zopakuj",
-        ))?;
-    ensure!(status.success(), "winget ended with {status}");
-    Ok(())
+    pub fn exists(self) -> bool {
+        self.path().is_some_and(|p| p.exists())
+    }
+
+    pub fn set(self, on: bool) -> Result<()> {
+        let path = self.path().context("Windows does not say where this folder is")?;
+        if !on {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("removing the shortcut"),
+                _ => Ok(()),
+            };
+        }
+        let args = match self {
+            Self::Startup => "app --hidden",
+            Self::SendTo => "send",
+        };
+        let status = powershell(
+            "$ErrorActionPreference = 'Stop'
+            $l = (New-Object -ComObject WScript.Shell).CreateShortcut($env:USYNC_LINK)
+            $l.TargetPath = $env:USYNC_EXE
+            $l.Arguments = $env:USYNC_ARGS
+            $l.Save()",
+            &[("USYNC_LINK", path.as_os_str()), ("USYNC_ARGS", args.as_ref())],
+        )?;
+        ensure!(status.success() && path.exists(), "the shortcut was not created");
+        Ok(())
+    }
 }

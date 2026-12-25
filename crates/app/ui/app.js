@@ -8,7 +8,7 @@ history.replaceState(null, "", location.pathname);
 
 let S = null; // last state from the program
 let offline = false;
-const ui = { page: "home", dialog: null, form: {}, bench: {}, tasks: null, checks: null, files: null, busy: new Set() };
+const ui = { page: "home", dialog: null, form: {}, checks: null, checking: false, update: null, busy: new Set() };
 
 const L = (en, sk) => (S && S.lang === "en" ? en : sk);
 /** One, few (2 to 4), many: Slovak has three forms. */
@@ -114,9 +114,13 @@ function explain(e) {
     ["FOLDER_MISSING", L("The folder is missing or was replaced. If it is on an external disk, connect it. Nothing was deleted on the other PC.", "Priečinok chýba alebo je vymenený. Ak je na externom disku, pripoj ho. Na druhom PC sa nič nezmazalo.")],
     ["FOLDER_PAUSED", L("Paused on the other PC.", "Na druhom PC je to pozastavené.")],
     ["NOTHING_TO_SEND", L("There are no files in it.", "Nie sú v tom žiadne súbory.")],
-    ["RECEIVE_OFF", L("The other PC does not accept files. Turn it on there in Settings.", "Druhý PC neprijíma súbory. Zapni to tam v Nastaveniach.")],
     ["DISK_FULL", L("There is not enough space on the other PC.", "Na druhom PC nie je dosť miesta.")],
-    ["COMMANDS_OFF", L("The other PC does not allow this. Turn on commands there in Settings.", "Druhý PC to nemá povolené. Zapni tam v Nastaveniach spúšťanie príkazov.")],
+    ["HELPER_OFF", L("The other PC does not allow this. Open Settings there and turn on “This PC helps”.", "Druhý PC to nemá povolené. Otvor tam Nastavenia a zapni „Tento PC pomáha“.")],
+    ["PROJECT_BUSY", L("Another command is still running in this folder.", "V tomto priečinku ešte beží iný príkaz.")],
+    ["RESULT_WAITING", L("The result of an earlier command in this folder has not come back yet. Try it again in a moment.", "Výsledok skoršieho príkazu v tomto priečinku sa ešte nevrátil. Skús to o chvíľu.")],
+    ["TASK_GONE", L("The other PC no longer has this task. Run it again.", "Druhý PC už túto úlohu nemá. Spusti ju znova.")],
+    ["FOLDER_GONE", L("This folder does not exist.", "Tento priečinok neexistuje.")],
+    ["NOT_PAIRED", L("First connect the other PC.", "Najprv pripoj druhý PC.")],
     ["WAKE_UNKNOWN", L("Connect to that PC once first, so that UltraSync learns its address.", "Najprv sa k tomu PC aspoň raz pripoj, aby UltraSync poznal jeho adresu.")],
     ["CANCELLED", L("Cancelled.", "Zrušené.")],
     ["NO_COMMAND", L("Write a command.", "Napíš príkaz.")],
@@ -158,7 +162,7 @@ async function refresh() {
   try {
     S = await call("state");
     document.documentElement.lang = S.lang;
-    if (dropped !== null && S.dropped[0] !== dropped && S.dropped[1].length) onDrop(S.dropped[1]);
+    if (dropped !== null && S.dropped[0] !== dropped && S.dropped[1].length) await onDrop(S.dropped);
     dropped = S.dropped[0];
     if (!S.peers.length && ui.page === "home" && S.pairing.step.state === "off") await call("pair_start");
   } catch (e) {
@@ -167,47 +171,42 @@ async function refresh() {
   draw();
 }
 
-function onDrop(paths) {
+/** A single folder can be sent or shared; everything else is sent at once. */
+async function onDrop([number, paths, folder]) {
+  dropped = number;
   if (!S.peers.length) return;
-  ui.dialog = { type: "dropped", paths };
+  if (folder && paths.length === 1) ui.dialog = { type: "dropped", paths };
+  else await go("send", { paths });
 }
 
 /* ---------- parts of pages ---------- */
 
-const ICONS = {
-  home: "M3 11.5 12 4l9 7.5M5.5 9.8V20h13V9.8",
-  folders: "M3 6.5h6l2 2.5h10v10.5H3zM8 14h8M13.5 11.5 16 14l-2.5 2.5",
-  files: "M12 15V4M7.5 8.5 12 4l4.500 4.500M4 15v5h16v-5",
-  tasks: "M4 5h16v14H4zM7.500 9.500 10 12l-2.500 2.500M12.500 15H16",
-  ai: "M12 3.500 14 10l6.500 2-6.500 2-2 6.500-2-6.500-6.500-2L10 10z",
-  settings: "M4 7h9M17 7h3M4 17h3M11 17h9M15 4.800v4.400M9 14.800v4.400",
-  video: "M3.500 6h12v12h-12zM15.500 10.500l5-2.500v8l-5-2.500",
-};
-const icon = (name) => html`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
+const GEAR = "M4 7h9M17 7h3M4 17h3M11 17h9M15 4.800v4.400M9 14.800v4.400";
+const icon = (path) => html`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
 const bar = (p, hot) => html`<div class="bar${hot ? " hot" : ""}"><i style="--p:${Math.min(100, Math.max(0, p || 0)).toFixed(1)}"></i></div>`;
 const state = (kind, text) => html`<span class="state ${kind}">${text}</span>`;
-const toggle = (label, hint, on, name, extra = {}) => html`<div class="row">
+const toggle = (label, hint, on, name) => html`<div class="row">
   <div class="grow"><h3 id="t-${name}">${label}</h3><p class="soft small">${hint}</p></div>
-  <button class="switch" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="t-${name}" ${act(name, { on: !on, ...extra })}></button></div>`;
+  <button class="switch" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="t-${name}" ${act(name, { on: !on })}></button></div>`;
+const other = () => S.peers.find((p) => p.online) ?? S.peers[0];
 const peerName = (id) => S.peers.find((p) => p.id === id)?.name ?? L("the other PC", "druhý PC");
-const online = () => S.peers.filter((p) => p.online);
 
 function folderState(f) {
   const p = f.progress, who = peerName(f.peer);
   if (f.link === "ended") return ["warn", L(`${who} no longer shares it`, `${who} ho už nezdieľa`)];
   if (f.paused) return ["", L("Paused", "Pozastavené")];
-  if (f.link === "waiting") return ["work", f.online ? L(`Waiting: confirm it on ${who}`, `Čaká: potvrď to na ${who}`) : L(`Waiting until ${who} is on`, `Čaká, kým bude ${who} zapnutý`)];
+  if (f.link === "waiting") return ["work", f.online ? L(`Confirm it on ${who}`, `Potvrď to na ${who}`) : L(`Waits for ${who}`, `Čaká na ${who}`)];
   if (p.phase === "scanning") return ["work", p.files_total > 50 ? L(`Reading files, ${num(p.files)} of ${num(p.files_total)}`, `Čítam súbory, ${num(p.files)} z ${num(p.files_total)}`) : L("Looking for changes", "Hľadám zmeny")];
   if (p.phase === "comparing") return ["work", L("Comparing", "Porovnávam")];
   if (p.phase === "transferring") return ["work", L(`Copying, ${size(p.bytes)} of ${size(p.bytes_total)}`, `Prenášam, ${size(p.bytes)} z ${size(p.bytes_total)}`)];
   if (f.ask) return ["warn", L("Waits for your decision", "Čaká na tvoje rozhodnutie")];
   if (f.error) return ["bad", explain(f.error)];
-  if (!f.online) return ["", L(`${who} is off, changes will wait`, `${who} je vypnutý, zmeny počkajú`)];
+  if (!f.online) return ["", L("Changes will wait", "Zmeny počkajú")];
   if (f.problems.length) return ["warn", L(`${files(f.problems.length)} not synchronized`, `Nesynchronizované: ${files(f.problems.length)}`)];
   return f.last ? ["ok", L("Up to date", "Všetko je rovnaké")] : ["work", L("Starting", "Začínam")];
 }
 
-/** Things that wait for the user, shown on the first page and where they belong. */
+/** Things that wait for the user. */
 function attention() {
   const out = [];
   for (const o of S.offers)
@@ -231,191 +230,115 @@ const flip = (m) => ({ both: "both", send: "receive", receive: "send" })[m];
 const modeText = (m, who) =>
   m === "both" ? L("Changes go both ways.", "Zmeny idú oboma smermi.") : m === "send" ? L(`Backup: only from this PC to ${who}.`, `Záloha: iba z tohto PC na ${who}.`) : L(`Backup: only from ${who} to this PC.`, `Záloha: iba z ${who} na tento PC.`);
 
-function pc(name, sys, sub, on, menu) {
+function pc(name, sys, sub, on, button) {
   const used = sys ? 100 - (100 * sys.ram_available) / sys.ram_total : 0;
   return html`<div class="card pc${on ? "" : " off"}">
-    <div class="row"><div class="grow"><h2 class="cut" title="${name}">${name}</h2><p class="soft small cut" title="${sys?.cpu ?? ""}">${sub}</p></div>${menu}</div>
+    <div class="row"><div class="grow"><h2 class="cut" title="${name}">${name}</h2><p class="soft small cut" title="${sys?.cpu ?? ""}">${sub}</p></div>${button}</div>
     ${sys && html`<div class="stack small">
       <div class="meter"><span class="soft">${L("Processor", "Procesor")}</span>${bar(on ? sys.cpu_load : 0, sys.cpu_load > 85)}<span class="num">${on ? Math.round(sys.cpu_load) + " %" : "–"}</span></div>
       <div class="meter"><span class="soft">${L("Memory", "Pamäť")}</span>${bar(on ? used : 0, used > 90)}<span class="num">${on ? L(`${size(sys.ram_available)} free`, `${size(sys.ram_available)} voľných`) : size(sys.ram_total)}</span></div></div>`}
   </div>`;
 }
 
+function link(p) {
+  const old = p.error?.includes("protocol"), s = p.stats;
+  const button = html`<button class="btn" ${act("power", { peer: p.id })}>${p.online ? L("Power", "Napájanie") : L("Wake up", "Zobudiť")}</button>`;
+  return html`<div class="stack" data-key="${p.id}"><div class="pair">
+    ${pc(S.me.name, S.me.system, L("This PC", "Tento PC"), true)}
+    <div class="wire${p.online ? " on" : ""}" role="img" aria-label="${p.online ? L("Connected", "Spojené") : L("Not connected", "Nespojené")}"></div>
+    ${pc(p.name, s?.system, p.online ? s?.system.cpu ?? L("Connected", "Pripojený") : L("Off, or UltraSync is not open there", "Vypnutý alebo tam nebeží UltraSync"), p.online, button)}</div>
+    ${old && html`<div class="note warn"><div class="grow">${explain(p.error)}</div><button class="btn" ${act("page", { page: "settings" })}>${L("Update", "Aktualizovať")}</button></div>`}
+    ${!p.online && !old && html`<div class="row soft small"><span class="grow">${L("What you send or start now waits and goes as soon as it is on.", "Čo teraz pošleš alebo spustíš, počká a odíde, len čo sa zapne.")}</span><button class="btn plain" ${act("retry")}>${L("Connect now", "Spojiť hneď")}</button></div>`}</div>`;
+}
+
+function sending() {
+  const list = S.transfers.filter((t) => open(t)).concat(S.transfers.filter((t) => !open(t)).slice(0, 3));
+  return html`<section><div class="head"><h2>${L("Send files", "Poslať súbory")}</h2>${S.transfers.some((t) => !open(t)) && html`<button class="btn plain" ${act("transfers_clear")}>${L("Clear the list", "Vyčistiť zoznam")}</button>`}<button class="btn plain" ${act("inbox_open")}>${L("Received files", "Prijaté súbory")}</button></div>
+    <div class="card"><div class="drop"><p class="grow">${L("Drag files or folders anywhere into this window", "Pretiahni súbory alebo priečinky kamkoľvek do okna")}</p>
+      <div class="wrap"><button class="btn main" ${act("send_pick")}>${L("Choose files", "Vybrať súbory")}</button><button class="btn" ${act("send_pick_folder")}>${L("Choose a folder", "Vybrať priečinok")}</button></div></div>
+      ${list.length > 0 && html`<div class="rows after">${list.map(transfer)}</div>`}</div></section>`;
+}
+const open = (x) => x.state === "running" || x.state === "waiting";
+
 function transfer(t) {
   const running = t.state === "running";
-  const where = t.incoming ? L(`from ${t.peer}`, `z ${t.peer}`) : L(`to ${t.peer}`, `na ${t.peer}`);
-  const s = running ? state("work", t.total ? `${size(t.bytes)} / ${size(t.total)}` : L("Preparing", "Pripravujem"))
+  const s = t.state === "waiting" ? state("work", L(`Waits for ${t.peer}`, `Čaká na ${t.peer}`))
+    : running ? state("work", t.total ? `${size(t.bytes)} / ${size(t.total)}` : L("Preparing", "Pripravujem"))
     : t.state === "done" ? state("ok", t.incoming ? L("Received", "Prijaté") : L("Sent", "Odoslané"))
     : t.state === "cancelled" ? state("", L("Cancelled", "Zrušené")) : state("bad", L("Failed", "Nepodarilo sa"));
-  return html`<div class="stack" data-key="t${t.id}"><div class="row"><div class="grow"><h3 class="cut" title="${t.name}">${t.name}</h3>
-    <p class="soft small">${where}, ${files(t.files)}, ${size(t.total)}, ${ago(t.started)}</p></div>${s}
-    ${running ? html`<button class="btn" ${act("transfer_cancel", { id: t.id })}>${L("Cancel", "Zrušiť")}</button>` : t.path && html`<button class="btn" ${act("open", { path: t.path })}>${L("Show", "Zobraziť")}</button>`}</div>
+  const what = [t.incoming ? L(`from ${t.peer}`, `z ${t.peer}`) : L(`to ${t.peer}`, `na ${t.peer}`), t.files > 0 && `${files(t.files)}, ${size(t.total)}`, ago(t.started)].filter(Boolean).join(", ");
+  return html`<div class="stack" data-key="t${t.id}"><div class="row"><div class="grow"><h3 class="cut" title="${t.name}">${t.name}</h3><p class="soft small cut">${what}</p></div>${s}
+    ${open(t) ? html`<button class="btn" ${act("transfer_cancel", { id: t.id })}>${L("Cancel", "Zrušiť")}</button>` : t.path && html`<button class="btn" ${act("open", { path: t.path })}>${L("Show", "Zobraziť")}</button>`}</div>
     ${running && bar((100 * t.bytes) / t.total)}${t.state === "failed" && html`<p class="small state bad">${explain(t.error)}</p>`}</div>`;
 }
 
-const JOB = {
-  run: () => L("Command", "Príkaz"), video: () => L("Video", "Video"), pull: () => L("Model download", "Sťahovanie modelu"), serve: () => L("AI model", "AI model"),
-  install: () => L("Installation", "Inštalácia"), update: () => L("Update", "Aktualizácia"), result: () => L("Background task", "Úloha na pozadí"),
-};
-function job(j) {
-  const s = { running: ["work", L("Running", "Beží")], done: ["ok", L("Finished", "Hotovo")], failed: ["bad", L("Failed", "Zlyhalo")], stopped: ["", L("Stopped", "Zastavené")] }[j.state];
-  return html`<div class="row" data-key="j${j.id}"><div class="grow"><h3 class="cut" title="${j.title}">${j.title}</h3>
-    <p class="soft small cut">${JOB[j.kind]?.() ?? j.kind}, ${span(((j.ended ?? S.now) - j.started) / 1000)}${j.last && html` · <span class="mono">${j.last}</span>`}</p></div>${state(...s)}
-    <button class="btn" ${act("job_open", { id: j.id })}>${L("Output", "Výpis")}</button>
-    ${j.state === "running" ? html`<button class="btn" ${act("job_stop", { id: j.id })}>${L("Stop", "Zastaviť")}</button>` : html`<button class="btn plain" ${act("job_forget", { id: j.id })}>${L("Remove", "Odstrániť")}</button>`}</div>`;
+function folders() {
+  return html`<section><div class="head"><h2>${L("Shared folders", "Spoločné priečinky")}</h2>${S.folders.length > 0 && html`<button class="btn" ${act("dialog_folder")}>${L("Share a folder", "Zdieľať priečinok")}</button>`}</div>
+    <div class="card rows">${S.folders.length === 0 ? html`<div class="row"><p class="grow">${L("Choose a folder and it will be the same on both PCs. Deleted and replaced files can be brought back for 30 days.", "Vyber priečinok a bude rovnaký na oboch PC. Zmazané a prepísané súbory sa dajú 30 dní vrátiť.")}</p><button class="btn main" ${act("dialog_folder")}>${L("Share a folder", "Zdieľať priečinok")}</button></div>`
+      : S.folders.map((f) => {
+        const p = f.progress;
+        return html`<div class="stack" data-key="f${f.id}"><div class="row"><div class="grow"><h3 class="cut">${f.name}</h3><p class="soft small cut" title="${f.path}">${files(f.files)}, ${size(f.bytes)}</p></div>${state(...folderState(f))}
+          <button class="btn" ${act("open", { path: f.path })}>${L("Open", "Otvoriť")}</button><button class="btn" ${act("folder_detail", { id: f.id })}>${L("Options", "Možnosti")}</button></div>
+          ${p.phase === "transferring" && bar((100 * p.bytes) / (p.bytes_total || 1))}</div>`;
+      })}</div></section>`;
+}
+
+function running() {
+  const p = other(), f = ui.form, name = p.name;
+  if (p.online && p.stats && !p.stats.helper && !S.tasks.length)
+    return html`<section><h2>${L("Let the other PC work", "Nechať pracovať druhý PC")}</h2><div class="card pad"><p>${L(`Builds, tests and other commands can run on ${name}. Turn it on there: Settings, “This PC helps”.`, `Preklad kódu, testy a iné príkazy môžu bežať na ${name}. Zapni to tam: Nastavenia, „Tento PC pomáha“.`)}</p></div></section>`;
+  return html`<section><h2>${L(`Run on ${name}`, `Spustiť na ${name}`)}</h2>
+    <div class="card"><div class="pad stack"><div class="run">
+        <label class="field">${L("Project folder", "Priečinok projektu")}<span class="row tight"><input type="text" data-f="dir" value="${f.dir ?? S.recent[0]?.[0] ?? ""}" placeholder="D:\\projekt" spellcheck="false"><button class="btn" ${act("run_pick")}>${L("Choose", "Vybrať")}</button></span></label>
+        <label class="field">${L("Command", "Príkaz")}<span class="row tight"><input type="text" class="mono" data-f="command" value="${f.command ?? ""}" placeholder="npm test" spellcheck="false" data-enter="run_start"><button class="btn main" ${act("run_start")}>${L("Run", "Spustiť")}</button></span></label></div>
+      ${S.recent.length > 0 && html`<div class="wrap">${S.recent.map(([dir, command]) => html`<button class="chip" title="${dir}" ${act("run", { dir, command })}><span class="mono cut">${command}</span><span class="soft cut">${base(dir)}</span></button>`)}</div>`}
+      ${!S.tasks.length && html`<p class="soft small">${L("The folder is copied there and changed files come back by themselves. You can turn this PC off meanwhile.", "Priečinok sa tam skopíruje a zmenené súbory sa vrátia samy. Tento PC môžeš medzitým vypnúť.")}</p>`}</div>
+      ${S.tasks.length > 0 && html`<div class="rows after">${S.tasks.map(task)}</div>`}</div></section>`;
+}
+
+function taskState(t) {
+  if (t.state === "waiting") return ["work", t.stopping ? L("Stops once that PC is on", "Zastaví sa, keď sa PC zapne") : L("Waits for the other PC", "Čaká na druhý PC")];
+  if (t.stopping && t.state === "running") return ["work", L("Stopping", "Zastavujem")];
+  if (t.state === "failed") return ["bad", t.code != null ? L(`Failed, code ${t.code}`, `Zlyhalo, kód ${t.code}`) : L("Failed", "Nepodarilo sa")];
+  return { running: ["work", L("Running", "Beží")], done: ["ok", L("Finished", "Hotovo")], stopped: ["", L("Stopped", "Zastavené")] }[t.state];
+}
+function task(t) {
+  return html`<div class="stack" data-key="k${t.id}"><div class="row"><div class="grow"><h3 class="cut mono" title="${t.line}">${t.line}</h3>
+    <p class="soft small cut">${base(t.dir)}, ${t.ended ? ago(t.ended) : span((S.now - t.created) / 1000)}${t.last && html` · <span class="mono">${t.last}</span>`}</p></div>${state(...taskState(t))}
+    <button class="btn" ${act("task_open", { id: t.id })}>${L("Output", "Výpis")}</button>
+    ${open(t) ? !t.stopping && html`<button class="btn" ${act("task_stop", { id: t.id })}>${L("Stop", "Zastaviť")}</button>` : html`<button class="btn" ${act("task_again", { id: t.id })}>${L("Again", "Znova")}</button><button class="btn plain" ${act("task_forget", { id: t.id })}>${L("Remove", "Odstrániť")}</button>`}</div>
+    ${t.error && html`<p class="small state bad wide">${explain(t.error)}</p>`}</div>`;
 }
 
 /* ---------- pages ---------- */
 
 const pages = {
-  home() {
-    if (!S.peers.length) return welcome();
-    const recent = [
-      ...S.log.map((l) => ({ time: l.time, h: html`<div class="row"><div class="grow cut">${L("Folder", "Priečinok")} <b>${l.title}</b></div><span class="soft small">${changes(l.counts)}</span><span class="soft small">${ago(l.time)}</span></div>` })),
-      ...S.transfers.filter((t) => t.state === "done").map((t) => ({ time: t.started, h: html`<div class="row"><div class="grow cut">${t.incoming ? L("Received", "Prijaté") : L("Sent", "Odoslané")} <b>${t.name}</b></div><span class="soft small">${size(t.total)}</span><span class="soft small">${ago(t.started)}</span></div>` })),
-    ].sort((a, b) => b.time - a.time).slice(0, 6);
-    const bad = S.folders.filter((f) => ["bad", "warn"].includes(folderState(f)[0])).length;
-    const working = S.folders.some((f) => f.progress.phase === "transferring") || S.transfers.some((t) => t.state === "running");
-    const title = !online().length ? L("The other PC is off", "Druhý PC je vypnutý") : bad || S.offers.length ? L("Something needs you", "Niečo treba vybaviť") : working ? L("Copying files", "Prenášam súbory") : L("Your PCs are connected", "Tvoje PC sú spojené");
-    return html`<div class="head"><h1>${title}</h1></div>
-      ${attention()}
-      ${S.peers.map((p) => link(p))}
-      <div class="tiles">
-        <button class="tile" ${act("dialog_folder")}>${icon("folders")}<b>${L("Share a folder", "Zdieľať priečinok")}</b><span class="soft small">${L("The same files on both PCs", "Rovnaké súbory na oboch PC")}</span></button>
-        <button class="tile" ${act("send_pick")}>${icon("files")}<b>${L("Send files", "Poslať súbory")}</b><span class="soft small">${L("Or drag them into this window", "Alebo ich pretiahni do okna")}</span></button>
-        <button class="tile" ${act("page", { page: "tasks" })}>${icon("tasks")}<b>${L("Run on the other PC", "Spustiť na druhom PC")}</b><span class="soft small">${L("Commands, builds, tests", "Príkazy, preklad, testy")}</span></button>
-        <button class="tile" ${act("video_pick")}>${icon("video")}<b>${L("Convert videos", "Premeniť videá")}</b><span class="soft small">${L("Both PCs work on it", "Pracujú na tom oba PC")}</span></button>
-      </div>
-      ${S.folders.length > 0 && html`<section><h2>${L("Shared folders", "Spoločné priečinky")}</h2><div class="card rows">${S.folders.map((f) => html`<div class="row" data-key="h${f.id}"><b class="grow cut">${f.name}</b><span class="small">${state(...folderState(f))}</span><button class="btn" ${act("open", { path: f.path })}>${L("Open", "Otvoriť")}</button></div>`)}</div></section>`}
-      ${recent.length > 0 && html`<section><h2>${L("Recently", "Naposledy")}</h2><div class="card rows">${recent.map((r) => r.h)}</div></section>`}`;
-  },
-
-  folders() {
-    return html`<div class="head"><h1>${L("Folders", "Priečinky")}</h1>${S.peers.length > 0 && html`<button class="btn main" ${act("dialog_folder")}>${L("Share a folder", "Zdieľať priečinok")}</button>`}</div>
-      ${attention()}
-      ${S.folders.length === 0 ? html`<div class="card empty"><h2>${L("The same files on both PCs", "Rovnaké súbory na oboch PC")}</h2>
-        <p class="soft">${L("Choose a folder, for example Documents or a project. UltraSync keeps it the same on both PCs. Deleted and replaced files stay available for 30 days.", "Vyber priečinok, napríklad Dokumenty alebo projekt. UltraSync ho bude držať rovnaký na oboch PC. Zmazané a prepísané súbory ostanú dostupné 30 dní.")}</p>
-        ${S.peers.length ? html`<button class="btn main large" ${act("dialog_folder")}>${L("Choose a folder", "Vybrať priečinok")}</button>` : needPair()}</div>`
-      : html`<div class="card rows">${S.folders.map((f) => {
-          const [kind, text] = folderState(f), p = f.progress;
-          return html`<div class="stack" data-key="f${f.id}"><div class="row"><div class="grow"><h2 class="cut">${f.name}</h2><p class="soft small cut" title="${f.path}">${f.path}</p></div>
-            <div class="wrap"><button class="btn" ${act("open", { path: f.path })}>${L("Open", "Otvoriť")}</button><button class="btn" ${act("folder_detail", { id: f.id })}>${L("Options", "Možnosti")}</button></div></div>
-            ${p.phase === "transferring" && bar((100 * p.bytes) / (p.bytes_total || 1))}
-            <div class="row small">${state(kind, text)}<span class="grow"></span><span class="soft num">${files(f.files)}, ${size(f.bytes)}</span></div></div>`;
-        })}</div>`}`;
-  },
-
-  files() {
-    const c = S.me.clipboard, other = S.peers.find((p) => p.online && p.stats && !p.stats.clipboard);
-    return html`<div class="head"><h1>${L("Files and clipboard", "Súbory a schránka")}</h1></div>
-      ${S.peers.length ? html`<div class="drop"><h2>${L("Drag files or folders here", "Pretiahni sem súbory alebo priečinky")}</h2><p class="soft">${L("They appear on the other PC in the folder for received files.", "Na druhom PC sa objavia v priečinku pre prijaté súbory.")}</p>
-        <div class="wrap"><button class="btn main" ${act("send_pick")}>${L("Choose files", "Vybrať súbory")}</button><button class="btn" ${act("send_pick_folder")}>${L("Choose a folder", "Vybrať priečinok")}</button></div></div>` : html`<div class="card empty">${needPair()}</div>`}
-      <section><div class="card rows">
-        ${toggle(L("Shared clipboard", "Spoločná schránka"), L("Copy text or a picture on one PC, paste it on the other. Passwords from password managers are left out if the manager marks them.", "Skopíruj text alebo obrázok na jednom PC a vlož ho na druhom. Heslá zo správcov hesiel sa neposielajú, ak ich správca označí."), c, "set_clipboard")}
-        ${c && other && html`<div class="small state warn">${L(`Turn it on on ${other.name} too.`, `Zapni to aj na ${other.name}.`)}</div>`}
-        <div class="row"><div class="grow"><h3>${L("Received files", "Prijaté súbory")}</h3><p class="soft small cut" title="${S.me.inbox}">${S.me.inbox}</p></div>
-          <button class="btn" ${act("inbox_open")}>${L("Open", "Otvoriť")}</button><button class="btn" ${act("inbox_change")}>${L("Change", "Zmeniť")}</button></div>
-      </div></section>
-      ${S.transfers.length > 0 && html`<section><div class="head"><h2>${L("Transfers", "Prenosy")}</h2><button class="btn plain" ${act("transfers_clear")}>${L("Clear the list", "Vyčistiť zoznam")}</button></div><div class="card rows">${S.transfers.map(transfer)}</div></section>`}`;
-  },
-
-  tasks() {
-    const p = online()[0], allowed = p?.stats?.commands, jobs = S.jobs.filter((j) => ["run", "video", "result"].includes(j.kind));
-    const f = ui.form;
-    return html`<div class="head"><h1>${L("Tasks", "Úlohy")}</h1></div>
-      ${!S.peers.length && html`<div class="card empty">${needPair()}</div>`}
-      ${p && !allowed && html`<div class="note warn"><div class="grow"><h3>${L(`${p.name} does not allow commands`, `${p.name} nemá povolené príkazy`)}</h3><p class="small">${L("Open UltraSync there, go to Settings and turn on “Run commands from paired PCs”.", "Otvor tam UltraSync, choď do Nastavení a zapni „Spúšťať príkazy zo spárovaných PC“.")}</p></div></div>`}
-      ${S.peers.length > 0 && html`<section><h2>${L("Run a command", "Spustiť príkaz")}</h2><div class="card pad stack">
-        <label class="field">${L("Project folder", "Priečinok projektu")}<span class="row"><input type="text" data-f="dir" value="${f.dir ?? ""}" placeholder="D:\\projekt" spellcheck="false"><button class="btn" ${act("run_pick")}>${L("Choose", "Vybrať")}</button></span></label>
-        <label class="field">${L("Command", "Príkaz")}<input type="text" class="mono" data-f="command" value="${f.command ?? ""}" placeholder="npm test" spellcheck="false" data-enter="run_start"></label>
-        <label class="field">${L("Where", "Kde")}<select data-f="where">
-          <option value="there"${f.where === "there" || !f.where ? new Raw(" selected") : ""}>${L("On the other PC, and wait for the result", "Na druhom PC a počkať na výsledok")}</option>
-          <option value="auto"${f.where === "auto" ? new Raw(" selected") : ""}>${L("Automatically: there only if this PC is busy", "Automaticky: na druhom, len keď je tento PC vyťažený")}</option>
-          <option value="background"${f.where === "background" ? new Raw(" selected") : ""}>${L("In the background, I can turn this PC off", "Na pozadí, tento PC môžem vypnúť")}</option></select></label>
-        <p class="soft small">${L("The folder is copied there without files in .gitignore. Changed files come back.", "Priečinok sa tam skopíruje bez súborov z .gitignore. Zmenené súbory sa vrátia.")}</p>
-        <div><button class="btn main" ${act("run_start")}>${L("Run", "Spustiť")}</button></div></div></section>
-      <section><h2>${L("Convert videos to MP4", "Premeniť videá na MP4")}</h2><div class="card pad stack">
-        ${S.me.has_ffmpeg ? html`<p class="soft">${L("The graphics chips of both PCs share the work. The results are saved next to the videos.", "O prácu sa podelia grafiky oboch PC. Výsledky sa uložia vedľa videí.")}</p>
-          <label class="check"><input type="checkbox" data-f="quality"${f.quality ? new Raw(" checked") : ""}><span>${L("Slightly better quality, much slower", "Trochu lepšia kvalita, oveľa pomalšie")}</span></label>
-          <div class="wrap"><button class="btn main" ${act("video_pick")}>${L("Choose videos", "Vybrať videá")}</button><button class="btn" ${act("video_pick_folder")}>${L("Choose a folder", "Vybrať priečinok")}</button></div>`
-        : missing(L("ffmpeg does the conversion and is not installed on this PC (over 100 MB).", "Premenu robí program ffmpeg, ktorý na tomto PC chýba (vyše 100 MB)."), "ffmpeg")}</div></section>`}
-      ${jobs.length > 0 && html`<section><h2>${L("Started from this PC", "Spustené z tohto PC")}</h2><div class="card rows">${jobs.map(job)}</div></section>`}
-      ${p && html`<section><div class="head"><h2>${L(`In the background on ${p.name}`, `Na pozadí na ${p.name}`)}</h2><button class="btn plain" ${act("tasks_load", { peer: p.id })}>${ui.tasks ? L("Refresh", "Obnoviť") : L("Show", "Zobraziť")}</button></div>
-        ${ui.tasks && html`<div class="card rows">${ui.tasks.length ? ui.tasks.map((t) => task(p, t)) : html`<p class="soft">${L("Nothing is running or waiting there.", "Nič tam nebeží ani nečaká.")}</p>`}</div>`}</section>`}`;
-  },
-
-  ai() {
-    const run = S.jobs.find((j) => j.kind === "serve" && j.state === "running"), jobs = S.jobs.filter((j) => ["serve", "pull"].includes(j.kind));
-    const ready = run && /^Ready|Ctrl\+C/.test(run.last), p = online()[0];
-    const free = (S.me.system?.ram_available ?? 0) + (p?.stats?.system.ram_available ?? 0);
-    return html`<div class="head"><h1>${L("AI models", "AI modely")}</h1></div>
-      ${run && html`<div class="note tint"><div class="grow"><h3>${ready ? L(`${run.title} is ready`, `${run.title} je pripravený`) : L(`${run.title} is loading`, `${run.title} sa načítava`)}</h3><p class="small">${ready ? L("Programs can use it at http://127.0.0.1:8080/v1", "Programy ho nájdu na http://127.0.0.1:8080/v1") : run.last}</p></div>
-        <div class="wrap">${ready && html`<button class="btn main" ${act("open_ai")}>${L("Open chat", "Otvoriť chat")}</button>`}<button class="btn" ${act("job_stop", { id: run.id })}>${L("Stop", "Zastaviť")}</button></div></div>`}
-      ${!S.me.has_runtime && html`<div class="card pad stack">${missing(L("AI models need the Visual C++ runtime from Microsoft.", "AI modely potrebujú Visual C++ runtime od Microsoftu."), "runtime")}</div>`}
-      <section><h2>${L("On this PC", "Na tomto PC")}</h2>
-        ${S.models.length ? html`<div class="card rows">${S.models.map((m) => html`<div class="row" data-key="${m.name}"><div class="grow"><h3 class="cut">${m.name}</h3><p class="soft small">${size(m.size)}</p></div>
-          <button class="btn main" ${act("serve", { model: m.name })}${run ? new Raw(" disabled") : ""}>${L("Run", "Spustiť")}</button><button class="btn plain" ${act("model_remove", { name: m.name })}>${L("Delete", "Zmazať")}</button></div>`)}</div>`
-        : html`<p class="soft">${L("No model yet. Download one below.", "Zatiaľ žiadny. Stiahni si ho nižšie.")}</p>`}
-        <p class="soft small">${L(`Free memory: ${size(free)}${p ? " on both PCs together" : ""}. A model that does not fit on this PC is split between both. That adds memory, not speed.`, `Voľná pamäť: ${size(free)}${p ? " na oboch PC spolu" : ""}. Model, ktorý sa nezmestí na tento PC, sa rozdelí na oba. Pridá to pamäť, nie rýchlosť.`)}</p></section>
-      <section><h2>${L("Download from Hugging Face", "Stiahnuť z Hugging Face")}</h2><div class="card pad stack">
-        <div class="wrap">${["Qwen/Qwen3-4B-GGUF", "Qwen/Qwen3-8B-GGUF", "Qwen/Qwen3-30B-A3B-GGUF"].map((r) => html`<button class="btn" ${act("model_files", { repo: r })}>${r.split("/")[1].replace("-GGUF", "")}</button>`)}</div>
-        <label class="field">${L("Another repository", "Iný repozitár")}<span class="row"><input type="text" data-f="repo" value="${ui.form.repo ?? ""}" placeholder="Qwen/Qwen3-8B-GGUF" spellcheck="false" data-enter="model_files"><button class="btn" ${act("model_files")}>${L("Show files", "Ukázať súbory")}</button></span></label>
-        ${ui.files && html`<div class="rows card">${ui.files.list.length ? ui.files.list.map(([name, b]) => html`<div class="row"><span class="grow cut mono" title="${name}">${name}</span><span class="soft num">${size(b)}</span><button class="btn" ${act("pull", { repo: ui.files.repo, file: name })}>${L("Download", "Stiahnuť")}</button></div>`) : html`<p class="soft">${L("There are no GGUF files in it.", "Nie sú v ňom súbory GGUF.")}</p>`}</div>`}</div></section>
-      ${jobs.length > 0 && html`<section><h2>${L("Progress", "Priebeh")}</h2><div class="card rows">${jobs.map(job)}</div></section>`}`;
-  },
+  home: () => (S.peers.length ? html`${attention()}${S.peers.map(link)}${sending()}${folders()}${running()}` : welcome()),
 
   settings() {
-    const m = S.me, upd = S.jobs.find((j) => j.kind === "update"), installs = S.jobs.filter((j) => j.kind === "install");
-    return html`<div class="head"><h1>${L("Settings", "Nastavenia")}</h1></div>
+    const m = S.me, u = ui.update, c = ui.checks;
+    return html`<h1>${L("Settings", "Nastavenia")}</h1>
       <section><h2>${L("This PC", "Tento PC")}</h2><div class="card rows">
-        <label class="row"><b class="grow">${L("Name", "Názov")}</b><input type="text" style="max-width:260px" data-f="name" value="${ui.form.name ?? m.name}" data-enter="name_save">${ui.form.name != null && ui.form.name !== m.name && html`<button class="btn main" ${act("name_save")}>${L("Save", "Uložiť")}</button>`}</label>
-        <div class="row"><div class="grow"><h3>${L("Windows Firewall", "Windows Firewall")}</h3><p class="soft small">${m.firewall ? L("Allowed. Only PCs on your network can connect, and only paired ones are let in.", "Povolené. Pripojiť sa môžu len PC v tvojej sieti a dnu sa dostanú iba spárované.") : L("Not allowed. It is enough to allow it on one of the two PCs, best on the one that is always on.", "Nepovolené. Stačí to povoliť na jednom z dvoch PC, najlepšie na tom, ktorý býva zapnutý.")}</p></div>${m.firewall ? state("ok", L("Allowed", "Povolené")) : html`<button class="btn main" ${act("firewall")}>${L("Allow", "Povoliť")}</button>`}</div>
+        <label class="row"><b class="grow">${L("Name", "Názov")}</b><input type="text" class="short" data-f="name" value="${ui.form.name ?? m.name}" data-enter="name_save">${ui.form.name != null && ui.form.name !== m.name && html`<button class="btn main" ${act("name_save")}>${L("Save", "Uložiť")}</button>`}</label>
+        ${toggle(L("This PC helps", "Tento PC pomáha"), L("The other PC may run commands here, and turn this one off or restart it. It does not fall asleep and starts UltraSync with Windows.", "Druhý PC tu môže spúšťať príkazy a tento PC vypnúť alebo reštartovať. Sám sa neuspí a UltraSync spustí s Windowsom."), m.helper, "helper")}
         ${toggle(L("Start with Windows", "Spúšťať s Windowsom"), L("Quietly, only as an icon next to the clock.", "Potichu, iba ako ikona pri hodinách."), m.autostart, "set_autostart")}
-        ${toggle(L("Keep this PC awake", "Neuspávať tento PC"), L("So that the other PC can use it at any time. The screen may turn off.", "Aby ho druhý PC mohol kedykoľvek používať. Obrazovka sa vypnúť môže."), m.awake, "set_awake")}
+        ${toggle(L("Shared clipboard", "Spoločná schránka"), L("Copy text or a picture on one PC, paste it on the other. Turn it on on both. Passwords are left out if the password manager marks them.", "Text alebo obrázok skopíruješ na jednom PC a vložíš na druhom. Zapni ju na oboch. Heslá sa neposielajú, ak ich správca hesiel označí."), m.clipboard, "set_clipboard")}
+        ${toggle(L("Send with the right mouse button", "Posielať pravým tlačidlom"), L("In Explorer, right click a file, then Send to, Other PC. In Windows 11 it is under Show more options.", "V Prieskumníkovi klikni pravým na súbor, potom Odoslať a Druhý PC. Vo Windows 11 je to pod Zobraziť ďalšie možnosti."), m.send_to, "set_send_to")}
+        <div class="row"><div class="grow"><h3>${L("Folder for received files", "Priečinok pre prijaté súbory")}</h3><p class="soft small cut" title="${m.inbox}">${m.inbox}</p></div><button class="btn" ${act("inbox_change")}>${L("Change", "Zmeniť")}</button></div>
       </div></section>
-      <section><h2>${L("What paired PCs may do here", "Čo tu smú spárované PC")}</h2><div class="card rows">
-        ${toggle(L("Send files here", "Posielať sem súbory"), L("Only into the folder for received files. Nothing is overwritten.", "Iba do priečinka pre prijaté súbory. Nič sa neprepíše."), m.receive, "set_receive")}
-        ${m.has_ffmpeg ? toggle(L("Convert videos here", "Premieňať tu videá"), L("Lets the other PC use ffmpeg on this one.", "Dovolí druhému PC používať tu ffmpeg."), m.ffmpeg, "set_ffmpeg") : missing(L("Help with converting videos: ffmpeg is not installed (over 100 MB).", "Pomoc s videami: chýba ffmpeg (vyše 100 MB)."), "ffmpeg")}
-        ${toggle(L("Run commands from paired PCs", "Spúšťať príkazy zo spárovaných PC"), L("Also sleep, restart and shutdown. Gives full control of your account on this PC, so only between your own PCs.", "Aj uspanie, reštart a vypnutie. Dáva plnú kontrolu nad tvojím účtom na tomto PC, preto iba medzi vlastnými PC."), m.commands, "commands")}
+      <section><div class="head"><h2>${L("Connection", "Spojenie")}</h2><button class="btn" ${act("pair_more")}>${L("Pair a PC", "Spárovať PC")}</button></div><div class="card rows">
+        ${S.peers.map((p) => html`<div class="row"><div class="grow"><h3 class="cut">${p.name}</h3><p class="soft small mono cut">${p.addr}</p></div>${p.online ? state("ok", L("Connected", "Pripojený")) : state("", L("Off", "Vypnutý"))}<button class="btn bad" ${act("unpair_ask", { peer: p.id })}>${L("Remove", "Odstrániť")}</button></div>`)}
+        <div class="row"><div class="grow"><h3>${L("Windows Firewall", "Windows Firewall")}</h3><p class="soft small">${m.firewall ? L("Only PCs on your network can connect, and only paired ones are let in.", "Pripojiť sa môžu len PC v tvojej sieti a dnu sa dostanú iba spárované.") : L("It is enough to allow it on one of the two PCs, best on the one that is always on.", "Stačí to povoliť na jednom z dvoch PC, najlepšie na tom, ktorý býva zapnutý.")}</p></div>${m.firewall ? state("ok", L("Allowed", "Povolené")) : html`<button class="btn main" ${act("firewall")}>${L("Allow", "Povoliť")}</button>`}</div>
+        <div class="stack"><div class="row"><div class="grow"><h3>${L("Check the connection", "Skontrolovať spojenie")}</h3><p class="soft small">${L("Measures the speed and finds a slow cable or a public network.", "Zmeria rýchlosť a nájde pomalý kábel alebo verejnú sieť.")}</p></div><button class="btn" ${act("check")}${ui.checking ? new Raw(" disabled") : ""}>${ui.checking ? L("Checking…", "Kontrolujem…") : L("Check", "Skontrolovať")}</button></div>
+          ${c && html`<div class="stack small">${c.speed && html`<p><b class="num">${num(c.speed.mbps)} Mbit/s</b> ${L("between the PCs, answer in", "medzi PC, odozva")} <span class="num">${c.speed.ms} ms</span></p>`}${c.lines.map((l) => html`<span class="soft">${l}</span>`)}${c.problems.length ? c.problems.map((l) => html`<span class="state warn wide">${l}</span>`) : state("ok", L("No problems found", "Žiadny problém sa nenašiel"))}</div>`}</div>
       </div></section>
-      ${installs.length > 0 && html`<section><div class="card rows">${installs.map(job)}</div></section>`}
-      <section><div class="head"><h2>${L("Paired PCs", "Spárované PC")}</h2><button class="btn" ${act("pair_more")}>${L("Pair a PC", "Spárovať PC")}</button></div>
-        ${S.peers.length > 0 && html`<div class="card rows">${S.peers.map((p) => html`<div class="row"><div class="grow"><h3 class="cut">${p.name}</h3><p class="soft small mono cut">${p.addr}</p></div>${p.online ? state("ok", L("Connected", "Pripojený")) : state("", L("Off", "Vypnutý"))}<button class="btn bad" ${act("unpair_ask", { peer: p.id })}>${L("Remove", "Odstrániť")}</button></div>`)}</div>`}</section>
-      <section><h2>${L("Check and update", "Kontrola a aktualizácia")}</h2><div class="card rows">
-        <div class="stack"><div class="row"><div class="grow"><h3>${L("Check this PC", "Skontrolovať tento PC")}</h3><p class="soft small">${L("Finds a slow cable, a public network or missing programs.", "Nájde pomalý kábel, verejnú sieť alebo chýbajúce programy.")}</p></div><button class="btn" ${act("doctor")}>${L("Check", "Skontrolovať")}</button></div>
-          ${ui.checks && html`<div class="stack small">${ui.checks.lines.map((l) => html`<span class="mono">${l}</span>`)}${ui.checks.problems.length ? ui.checks.problems.map((l) => html`<span class="state warn" style="white-space:normal">${l}</span>`) : state("ok", L("No problems found", "Žiadny problém sa nenašiel"))}</div>`}</div>
-        <div class="stack"><div class="row"><div class="grow"><h3>UltraSync ${S.version}</h3><p class="soft small">${upd ? upd.last || L("Checking", "Kontrolujem") : L("Both PCs need the same version.", "Oba PC potrebujú rovnakú verziu.")}</p></div>
-          ${upd?.state === "done" && upd.last.startsWith("Updated") ? html`<button class="btn main" ${act("restart")}>${L("Restart UltraSync", "Reštartovať UltraSync")}</button>` : html`<button class="btn" ${act("update")}${upd?.state === "running" ? new Raw(" disabled") : ""}>${L("Look for updates", "Hľadať aktualizáciu")}</button>`}</div></div>
-      </div></section>
-      <div class="row soft small"><span class="grow">${L("When you close this window, UltraSync goes on next to the clock.", "Keď okno zavrieš, UltraSync beží ďalej pri hodinách.")}</span><button class="btn bad" ${act("quit_ask")}>${L("Quit UltraSync", "Ukončiť UltraSync")}</button></div>`;
+      <section><h2>UltraSync ${S.version}</h2><div class="card rows">
+        <div class="row"><p class="grow">${u ? (u.tag ? L(`${u.tag} is installed. Restart UltraSync, and update the other PC too.`, `${u.tag} je nainštalovaná. Reštartuj UltraSync a aktualizuj aj druhý PC.`) : L("This is the newest version.", "Toto je najnovšia verzia.")) : L("Both PCs need the same version.", "Oba PC potrebujú rovnakú verziu.")}</p>
+          ${u?.tag ? html`<button class="btn main" ${act("restart")}>${L("Restart UltraSync", "Reštartovať UltraSync")}</button>` : html`<button class="btn" ${act("update")}>${L("Look for updates", "Hľadať aktualizáciu")}</button>`}</div>
+        <div class="row"><p class="grow">${L("When you close this window, UltraSync goes on next to the clock.", "Keď okno zavrieš, UltraSync beží ďalej pri hodinách.")}</p><button class="btn bad" ${act("quit_ask")}>${L("Quit", "Ukončiť")}</button></div>
+      </div></section>`;
   },
 };
-
-const changes = ([out, into, gone]) => [out && L(`${num(out)} sent`, n(out, "odoslaný", "odoslané", "odoslaných")), into && L(`${num(into)} received`, n(into, "prijatý", "prijaté", "prijatých")), gone && L(`${num(gone)} deleted`, n(gone, "zmazaný", "zmazané", "zmazaných"))].filter(Boolean).join(", ") || L("two versions", "dve verzie");
-const needPair = () => html`<p class="soft">${L("First connect the other PC.", "Najprv pripoj druhý PC.")}</p><button class="btn main" ${act("pair_more")}>${L("Connect a PC", "Pripojiť PC")}</button>`;
-const missing = (text, what) => {
-  const j = S.jobs.find((j) => j.kind === "install" && j.state === "running");
-  return html`<div class="row"><p class="grow">${text}</p><button class="btn" ${act("install_ask", { what })}${j ? new Raw(" disabled") : ""}>${j ? L("Installing", "Inštalujem") : L("Install", "Nainštalovať")}</button></div>`;
-};
-
-function task(p, t) {
-  const st = t.state === "Running" ? ["work", L("Running", "Beží")] : t.state === "Interrupted" ? ["bad", L("Interrupted", "Prerušená")] : t.state.Finished.code === 0 ? ["ok", L("Finished", "Hotová")] : ["bad", L(`Failed, code ${t.state.Finished.code}`, `Zlyhala, kód ${t.state.Finished.code}`)];
-  return html`<div class="row"><div class="grow"><h3 class="cut mono">${t.line}</h3><p class="soft small">${L(`started ${span(t.age)} ago`, `spustená pred ${span(t.age)}`)}</p></div>${state(...st)}
-    <button class="btn" ${act("task_result", { id: t.id })}>${L("Get the result", "Vyzdvihnúť")}</button><button class="btn plain" ${act("task_cancel", { peer: p.id, id: t.id })}>${t.state === "Running" ? L("End", "Ukončiť") : L("Drop", "Zahodiť")}</button></div>`;
-}
-
-function link(p) {
-  const b = ui.bench[p.id], s = p.stats;
-  const power = html`<button class="btn plain" ${act("power", { peer: p.id })}>${p.online ? L("Power", "Napájanie") : L("Wake up", "Zobudiť")}</button>`;
-  const old = p.error?.includes("protocol");
-  return html`<div class="pair" data-key="${p.id}">
-    ${pc(S.me.name, S.me.system, L("This PC", "Tento PC"), true)}
-    <div class="wire${p.online ? " on" : ""} small">${p.online ? (b ? html`<span class="num"><b>${num(Math.round(Math.min(b.up_mbps, b.down_mbps)))}</b> Mbit/s<br><span class="soft">${b.rtt_p50_ms.toLocaleString(S.lang, { maximumFractionDigits: 1 })} ms</span></span>` : html`<button class="btn" ${act("bench", { peer: p.id })}>${L("Measure", "Zmerať")}</button>`) : html`<span class="soft">${L("Not connected", "Nespojené")}</span>`}</div>
-    ${pc(p.name, s?.system, p.online ? (s ? s.system.cpu : L("Connected", "Pripojený")) : L("Off or UltraSync is not running there", "Vypnutý alebo tam nebeží UltraSync"), p.online, power)}</div>
-    ${b && Math.min(b.up_mbps, b.down_mbps) < 120 && html`<p class="soft small">${L("This connection is slow. A Cat5e cable or better usually gives ten times more.", "Toto spojenie je pomalé. Kábel Cat5e alebo lepší zvyčajne dá desaťkrát viac.")}</p>`}
-    ${old && html`<div class="note warn"><div class="grow">${explain(p.error)}</div><button class="btn" ${act("page", { page: "settings" })}>${L("Update", "Aktualizovať")}</button></div>`}
-    ${!p.online && !old && html`<div class="row soft small"><span class="grow">${L(`Open UltraSync on ${p.name}. It connects by itself.`, `Otvor UltraSync na ${p.name}. Spojí sa to samo.`)}</span><button class="btn plain" ${act("retry")}>${L("Try now", "Skúsiť hneď")}</button></div>`}`;
-}
 
 function pairing() {
   const { step, found } = S.pairing;
@@ -427,12 +350,12 @@ function pairing() {
     ${step.state === "failed" && html`<div class="note bad"><div class="grow">${explain(step.error)}</div><button class="btn" ${act("pair_start")}>${L("Try again", "Skúsiť znova")}</button></div>`}
     ${found.map((d) => html`<div class="card pad row"><div class="grow"><h3>${d.name}</h3><p class="soft small mono">${d.addrs[0].split(":")[0]}</p></div><button class="btn main" ${act("pair_connect", { addrs: d.addrs })}>${L("Connect", "Spojiť")}</button></div>`)}
     ${step.state !== "failed" && !found.length && html`<p>${state("work", L("Looking for the other PC on your network…", "Hľadám druhý PC v tvojej sieti…"))}</p>`}
-    <details><summary class="soft">${L("It is not found? Enter its address", "Nenašiel sa? Zadaj jeho adresu")}</summary><div class="row" style="margin-top:8px"><input type="text" data-f="ip" value="${ui.form.ip ?? ""}" placeholder="192.168.0.20" style="max-width:220px" data-enter="pair_ip"><button class="btn" ${act("pair_ip")}>${L("Connect", "Spojiť")}</button></div></details></div>`;
+    <details><summary class="soft">${L("It is not found? Enter its address", "Nenašiel sa? Zadaj jeho adresu")}</summary><div class="row under"><input type="text" class="short" data-f="ip" value="${ui.form.ip ?? ""}" placeholder="192.168.0.20" data-enter="pair_ip"><button class="btn" ${act("pair_ip")}>${L("Connect", "Spojiť")}</button></div></details></div>`;
 }
 
 function welcome() {
   const m = S.me;
-  return html`<div class="stack"><h1>${L("Connect your two PCs", "Spoj svoje dva počítače")}</h1><p class="soft">${L("Shared folders, files, clipboard and work, straight between them, without the cloud.", "Spoločné priečinky, súbory, schránka aj práca, priamo medzi nimi a bez cloudu.")}</p></div>
+  return html`<div class="stack"><h1>${L("Connect your two PCs", "Spoj svoje dva počítače")}</h1><p class="soft">${L("Shared folders, files and work, straight between them, without the cloud.", "Spoločné priečinky, súbory aj práca, priamo medzi nimi a bez cloudu.")}</p></div>
     <div class="card pad"><ol class="steps">
       <li class="${m.firewall ? "done" : ""}"><div class="stack"><h2>${L("Allow connections", "Povoľ spojenie")}</h2>${m.firewall ? html`<p class="soft">${L("Done.", "Hotovo.")}</p>` : html`<p class="soft">${L("Windows will ask for administrator rights, answer Yes. Only PCs on your network will be able to connect.", "Windows si vypýta práva správcu, potvrď Áno. Pripojiť sa budú môcť len PC v tvojej sieti.")}</p><div><button class="btn main" ${act("firewall")}>${L("Allow", "Povoliť")}</button></div>`}</div></li>
       <li><div class="stack"><h2>${L("Open UltraSync on the other PC", "Otvor UltraSync na druhom PC")}</h2><p class="soft">${L("Copy UltraSync.exe there, open it and do step 1 there too.", "Skopíruj tam UltraSync.exe, otvor ho a urob aj tam krok 1.")}</p></div></li>
@@ -477,24 +400,25 @@ const dialogs = {
         : !d.versions.list.length ? html`<p class="soft small">${L("None yet. Replaced and deleted files stay here for 30 days.", "Zatiaľ žiadne. Prepísané a zmazané súbory tu ostanú 30 dní.")}</p>`
         : html`<div class="card rows small">${d.versions.list.map((v) => html`<div class="row"><span class="grow cut mono" title="${v.path}">${v.path}</span><span class="soft num">${v.time.slice(0, 16).replace(/(\d+)-(\d+)$/, "$1:$2")}</span><button class="btn" ${act("folder_restore", { id: f.id, version: v.id })}>${L("Restore", "Obnoviť")}</button></div>`)}</div>
           ${d.versions.total > d.versions.list.length && html`<p class="soft small">${L(`The newest ${d.versions.list.length} of ${num(d.versions.total)}.`, `Najnovších ${d.versions.list.length} z ${num(d.versions.total)}.`)}</p>`}`}</section>
-      <section><h3>${L("Left out", "Vynechané")}</h3><p class="soft small">${L("Names that are not synchronized, one per line. * stands for anything.", "Názvy, ktoré sa nesynchronizujú, jeden na riadok. * znamená čokoľvek.")}</p>
+      <details><summary class="soft">${L("Left out", "Vynechané")}</summary><div class="stack under"><p class="soft small">${L("Names that are not synchronized, one per line. * stands for anything.", "Názvy, ktoré sa nesynchronizujú, jeden na riadok. * znamená čokoľvek.")}</p>
         <textarea rows="5" class="mono" data-d="skip" spellcheck="false">${d.skip ?? f.skip.join("\n")}</textarea>
-        ${d.skip != null && d.skip !== f.skip.join("\n") && html`<div><button class="btn main" ${act("skip_save", { id: f.id })}>${L("Save", "Uložiť")}</button></div>`}</section>`;
+        ${d.skip != null && d.skip !== f.skip.join("\n") && html`<div><button class="btn main" ${act("skip_save", { id: f.id })}>${L("Save", "Uložiť")}</button></div>`}</div></details>`;
   },
-  job(d) {
-    const j = S.jobs.find((j) => j.id === d.id);
-    if (!j) return null;
-    return html`<div class="head"><h2 class="cut">${j.title}</h2>${j.state === "running" && html`<button class="btn" ${act("job_stop", { id: j.id })}>${L("Stop", "Zastaviť")}</button>`}<button class="btn" ${act("close")}>${L("Close", "Zavrieť")}</button></div><pre class="out" tabindex="0">${(d.lines ?? []).join("\n") || L("No output yet.", "Zatiaľ bez výpisu.")}</pre>`;
+  task(d) {
+    const t = S.tasks.find((t) => t.id === d.id);
+    if (!t) return null;
+    return html`<div class="head"><h2 class="cut mono">${t.line}</h2>${open(t) && !t.stopping && html`<button class="btn" ${act("task_stop", { id: t.id })}>${L("Stop", "Zastaviť")}</button>`}<button class="btn" ${act("close")}>${L("Close", "Zavrieť")}</button></div>
+      <div class="row small">${state(...taskState(t))}<span class="grow"></span><span class="soft">${t.dir}</span></div>
+      ${t.error && html`<p class="state bad wide">${explain(t.error)}</p>`}
+      <pre class="out">${(d.lines ?? []).join("\n")}</pre>
+      ${open(t) && html`<p class="soft small">${L("You can close this window. The changed files come back by themselves.", "Okno môžeš zavrieť. Zmenené súbory sa vrátia samy.")}</p>`}`;
   },
   confirm(d) {
     return html`<h2>${d.title}</h2><p>${d.text}</p><div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button><button class="btn ${d.bad ? "bad" : "main"}" ${act("confirmed")}>${d.yes}</button></div>`;
   },
   dropped(d) {
-    const p = online()[0];
-    return html`<h2>${d.paths.length === 1 ? base(d.paths[0]) : L(`${d.paths.length} items`, n(d.paths.length, "položka", "položky", "položiek"))}</h2><p class="soft">${L("What to do with it?", "Čo s tým?")}</p>
-      <div class="stack">${p ? S.peers.filter((p) => p.online).map((p) => html`<button class="btn main large" ${act("dropped_send", { peer: p.id })}>${L(`Send to ${p.name}`, `Poslať na ${p.name}`)}</button>`) : html`<p class="state warn">${L("The other PC is off, so it cannot be sent now.", "Druhý PC je vypnutý, teraz sa to poslať nedá.")}</p>`}
-      ${d.paths.length === 1 && html`<button class="btn large" ${act("dropped_share")}>${L("Share as a folder", "Zdieľať ako priečinok")}</button>`}
-      ${S.me.has_ffmpeg && html`<button class="btn large" ${act("dropped_video")}>${L("Convert videos to MP4", "Premeniť videá na MP4")}</button>`}</div>
+    return html`<h2>${base(d.paths[0])}</h2><p class="soft">${L("What to do with this folder?", "Čo s týmto priečinkom?")}</p>
+      <div class="stack"><button class="btn main large" ${act("dropped_send")}>${L("Send a copy", "Poslať kópiu")}</button><button class="btn large" ${act("dropped_share")}>${L("Keep it the same on both PCs", "Držať ho rovnaký na oboch PC")}</button></div>
       <div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button></div>`;
   },
   power(d) {
@@ -502,8 +426,8 @@ const dialogs = {
     if (!p) return null;
     if (!p.online) return html`<h2>${L(`Wake up ${p.name}`, `Zobudiť ${p.name}`)}</h2><p>${L("Sends a signal over the network cable. It works only if “Wake on LAN” is turned on in the BIOS of that PC.", "Pošle signál cez sieťový kábel. Funguje, len ak má ten PC v BIOS-e zapnuté „Wake on LAN“.")}</p>
       <div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button><button class="btn main" ${act("wake", { peer: p.id })}>${L("Wake up", "Zobudiť")}</button></div>`;
-    const b = (action, text) => html`<button class="btn large" ${act("power_act", { peer: p.id, action })}${p.stats?.commands ? "" : new Raw(" disabled")}>${text}</button>`;
-    return html`<h2>${p.name}</h2>${!p.stats?.commands && html`<p class="state warn" style="white-space:normal">${explain("COMMANDS_OFF")}</p>`}<p class="soft">${L("Restart and shutdown start after 30 seconds. Unsaved work on that PC is lost.", "Reštart a vypnutie začnú po 30 sekundách. Neuložená práca na tom PC sa stratí.")}</p>
+    const b = (action, text) => html`<button class="btn large" ${act("power_act", { peer: p.id, action })}${p.stats?.helper ? "" : new Raw(" disabled")}>${text}</button>`;
+    return html`<h2>${p.name}</h2>${!p.stats?.helper && html`<p class="state warn wide">${explain("HELPER_OFF")}</p>`}<p class="soft">${L("Restart and shutdown start after 30 seconds. Unsaved work on that PC is lost.", "Reštart a vypnutie začnú po 30 sekundách. Neuložená práca na tom PC sa stratí.")}</p>
       <div class="wrap">${b("sleep", L("Sleep", "Uspať"))}${b("restart", L("Restart", "Reštartovať"))}${b("shutdown", L("Shut down", "Vypnúť"))}</div><div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button></div>`;
   },
   pair() {
@@ -521,15 +445,7 @@ const close = () => {
   if (ui.dialog?.type === "pair") call("pair_stop").catch(() => {});
   ui.dialog = null;
 };
-const sendTo = async (paths, peer) => {
-  if (!paths?.length) return;
-  const p = peer ?? online()[0]?.id;
-  if (!p) return toast(L("The other PC is off.", "Druhý PC je vypnutý."), true);
-  if (await go("send", { peer: p, paths })) ui.page = "files";
-};
-const video = async (paths) => {
-  if (paths?.length && (await go("video", { paths, quality: !!ui.form.quality }))) ui.page = "tasks";
-};
+const send = (paths) => paths?.length && go("send", { paths });
 
 const actions = {
   page({ page }) {
@@ -552,16 +468,15 @@ const actions = {
     const d = ui.dialog;
     if (await go("folder_add", { path: d.path.trim().replace(/^"|"$/g, ""), peer: d.peer ?? S.peers[0].id, mode: d.mode })) {
       ui.dialog = null;
-      ui.page = "folders";
     }
   },
   offer({ id }) { ui.dialog = { type: "offer", id }; },
   async offer_accept({ id }) {
-    if (await go("offer_accept", { id })) (ui.dialog = null), (ui.page = "folders");
+    if (await go("offer_accept", { id })) ui.dialog = null;
   },
   async offer_pick({ id }) {
     const path = await go("pick_folder");
-    if (typeof path === "string" && (await go("offer_accept", { id, path }))) (ui.dialog = null), (ui.page = "folders");
+    if (typeof path === "string" && (await go("offer_accept", { id, path }))) ui.dialog = null;
   },
   folder_detail({ id }) { ui.dialog = { type: "detail", id, wide: true }; },
   async versions({ id }) {
@@ -577,30 +492,17 @@ const actions = {
   folder_remove_ask({ id }) {
     ask(L("Stop sharing?", "Prestať zdieľať?"), L("The files stay on both PCs, only later changes no longer travel.", "Súbory ostanú na oboch PC, iba ďalšie zmeny sa už neprenesú."), L("Stop sharing", "Prestať zdieľať"), () => go("folder_remove", { id }));
   },
-  async send_pick() { await sendTo(await go("pick_files")); },
+  async send_pick() { await send(await go("pick_files")); },
   async send_pick_folder() {
     const p = await go("pick_folder");
-    if (typeof p === "string") await sendTo([p]);
+    if (typeof p === "string") await send([p]);
   },
-  async dropped_send({ peer }) {
+  async dropped_send() {
     const { paths } = ui.dialog;
     ui.dialog = null;
-    await sendTo(paths, peer);
+    await send(paths);
   },
   dropped_share() { ui.dialog = { type: "folder", mode: "both", path: ui.dialog.paths[0] }; },
-  async dropped_video() {
-    const { paths } = ui.dialog;
-    ui.dialog = null;
-    await video(paths);
-  },
-  async video_pick() {
-    if (!S.me.has_ffmpeg) return actions.page({ page: "tasks" });
-    await video(await go("pick_files"));
-  },
-  async video_pick_folder() {
-    const p = await go("pick_folder");
-    if (typeof p === "string") await video([p]);
-  },
   inbox_open: () => go("open", { path: S.me.inbox }),
   async inbox_change() {
     const path = await go("pick_folder");
@@ -611,53 +513,39 @@ const actions = {
     if (typeof p === "string") ui.form.dir = p;
   },
   async run_start() {
-    const f = ui.form;
-    if (!f.dir?.trim()) return toast(L("Choose the project folder.", "Vyber priečinok projektu."), true);
-    const r = await go("run", { dir: f.dir.trim().replace(/^"|"$/g, ""), command: f.command ?? "", background: f.where === "background", auto: f.where === "auto" });
-    if (r) ui.dialog = { type: "job", id: r.id, wide: true };
+    const dir = (ui.form.dir ?? S.recent[0]?.[0] ?? "").trim().replace(/^"|"$/g, "");
+    if (!dir) return toast(L("Choose the project folder.", "Vyber priečinok projektu."), true);
+    if (await actions.run({ dir, command: ui.form.command ?? "" })) ui.form.command = "";
   },
-  async tasks_load({ peer }) {
-    const t = await go("tasks", { peer });
-    if (Array.isArray(t)) ui.tasks = t;
+  async run(a) {
+    const id = await go("run", a);
+    if (id) ui.dialog = { type: "task", id, wide: true };
+    return id;
   },
-  async task_result({ id }) {
-    const r = await go("task_result", { id });
-    if (r) ui.dialog = { type: "job", id: r.id, wide: true };
+  async task_again({ id }) {
+    const now = await go("task_again", { id });
+    if (now) ui.dialog = { type: "task", id: now, wide: true };
   },
-  async task_cancel(a) {
-    if (await go("task_cancel", a)) await actions.tasks_load({ peer: a.peer });
-  },
-  async job_open({ id }) {
-    ui.dialog = { type: "job", id, wide: true };
-    await output();
-  },
-  async model_files({ repo }) {
-    repo ??= ui.form.repo?.trim();
-    if (!repo) return;
-    const list = await go("model_files", { repo });
-    if (Array.isArray(list)) ui.files = { repo, list };
-  },
-  model_remove({ name }) {
-    ask(L("Delete the model?", "Zmazať model?"), name, L("Delete", "Zmazať"), () => go("model_delete", { name }));
-  },
-  async bench({ peer }) {
-    const b = await go("bench", { peer });
-    if (b) ui.bench[peer] = b;
-  },
-  async doctor() {
+  task_open({ id }) { ui.dialog = { type: "task", id, wide: true }; },
+  async check() {
+    if (ui.checking) return;
+    ui.checking = true;
+    draw();
     const c = await go("doctor");
-    if (c) ui.checks = c;
+    const p = S.peers.find((p) => p.online), b = c && p && (await go("bench", { peer: p.id }));
+    if (c) ui.checks = { ...c, speed: b && { mbps: Math.round(Math.min(b.up_mbps, b.down_mbps)), ms: b.rtt_p50_ms.toLocaleString(S.lang, { maximumFractionDigits: 1 }) } };
+    ui.checking = false;
+  },
+  async update() {
+    const tag = await go("update");
+    if (tag) ui.update = { tag: typeof tag === "string" ? tag : null };
   },
   async name_save() {
     if (await go("set_name", { name: ui.form.name ?? "" }, L("Saved.", "Uložené."))) delete ui.form.name;
   },
-  commands({ on }) {
-    if (!on) return go("set_commands", { on });
-    ask(L("Allow commands?", "Povoliť príkazy?"), L("Every paired PC will be able to run anything here under your account, for example read and delete your files. Allow it only between your own PCs.", "Každý spárovaný PC tu bude môcť pod tvojím účtom spustiť čokoľvek, napríklad čítať a mazať tvoje súbory. Povoľ to iba medzi vlastnými PC."), L("Allow", "Povoliť"), () => go("set_commands", { on }), false);
-  },
-  install_ask({ what }) {
-    const name = what === "ffmpeg" ? "ffmpeg" : "Visual C++ runtime";
-    ask(L(`Install ${name}?`, `Nainštalovať ${name}?`), L("It is downloaded with winget, the installer from Microsoft. By continuing you accept the license of the program.", "Stiahne sa cez winget, inštalátor od Microsoftu. Pokračovaním prijímaš licenciu programu."), L("Install", "Nainštalovať"), () => go("install", { what }), false);
+  helper({ on }) {
+    if (!on) return go("set_helper", { on });
+    ask(L("Let this PC help?", "Má tento PC pomáhať?"), L("Every paired PC will be able to run anything here under your account, for example read and delete your files. Allow it only between your own PCs.", "Každý spárovaný PC tu bude môcť pod tvojím účtom spustiť čokoľvek, napríklad čítať a mazať tvoje súbory. Povoľ to iba medzi vlastnými počítačmi."), L("Allow", "Povoliť"), () => go("set_helper", { on }), false);
   },
   pair_more() {
     if (!S.peers.length) return actions.page({ page: "home" });
@@ -689,11 +577,9 @@ function draw() {
     toast(L(`Connected with ${S.pairing.step.name}.`, `Spojené s ${S.pairing.step.name}.`));
     close();
   }
-  const count = { home: 0, folders: S.offers.length + S.folders.filter((f) => f.ask || f.conflicts.length || f.error).length, tasks: S.jobs.filter((j) => j.state === "running" && ["run", "video", "result"].includes(j.kind)).length, files: S.transfers.filter((t) => t.state === "running").length };
-  const names = { home: L("Overview", "Prehľad"), folders: L("Folders", "Priečinky"), files: L("Files", "Súbory"), tasks: L("Tasks", "Úlohy"), ai: L("AI", "AI"), settings: L("Settings", "Nastavenia") };
-  const body = html`<nav aria-label="UltraSync"><div class="brand">UltraSync</div>
-    ${Object.entries(names).map(([p, name]) => html`<button ${act("page", { page: p })}${ui.page === p ? new Raw(' aria-current="page"') : ""} title="${name}">${icon(p)}<span class="label">${name}</span>${count[p] > 0 && html`<span class="badge">${count[p]}</span>`}</button>`)}
-    <div class="foot small">${online().length && !offline ? state("ok", online().map((p) => p.name).join(", ")) : state("", S.peers.length ? L("Not connected", "Nespojené") : L("No PC yet", "Zatiaľ bez PC"))}</div></nav>
+  const settings = ui.page === "settings";
+  const body = html`<header><b class="brand">UltraSync</b><span class="grow"></span>
+    ${settings ? html`<button class="btn" ${act("page", { page: "home" })}>${L("Back", "Späť")}</button>` : html`<button class="btn plain icon" ${act("page", { page: "settings" })}>${icon(GEAR)}${L("Settings", "Nastavenia")}</button>`}</header>
     <main><div class="page" data-key="${ui.page}">${offline ? html`<div class="note bad">${explain("OFFLINE")}</div>` : pages[ui.page]()}</div></main>`;
   const box = ui.dialog && dialogs[ui.dialog.type](ui.dialog);
   if (ui.dialog && !box) ui.dialog = null;
@@ -708,15 +594,15 @@ function draw() {
   }
 }
 
-/** New output of the job whose window is open. */
+/** New output of the task whose window is open. */
 async function output() {
   const d = ui.dialog;
-  if (d?.type !== "job") return;
-  const j = S?.jobs.find((j) => j.id === d.id);
-  if (!j || (d.done && d.lines)) return;
+  if (d?.type !== "task") return;
+  const t = S?.tasks.find((t) => t.id === d.id);
+  if (!t || (d.done && d.lines)) return;
   try {
-    d.lines = await call("job_output", { id: d.id });
-    d.done = j.state !== "running";
+    d.lines = await call("task_output", { id: d.id });
+    d.done = !open(t);
   } catch { /* shown by refresh */ }
 }
 

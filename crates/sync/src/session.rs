@@ -72,9 +72,6 @@ pub enum Deletes {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
-    pub pushed: u64,
-    pub pulled: u64,
-    pub deleted: u64,
     pub conflicts: Vec<String>,
     pub problems: Vec<(String, String)>,
     /// So many deletions wait for the user's consent.
@@ -177,7 +174,6 @@ pub async fn answer(s: &mut Stream, mut side: Side, save: impl Fn() -> Result<()
                 let (mut results, need) = busy(s, move || Ok(resolve(&me, &list))).await?;
                 write(s, &Msg::Need(need.clone())).await?;
                 receive(s, &side, &items, &need, &mut results).await?;
-                out.pulled += results.iter().filter(|r| r.is_none()).count() as u64;
                 write(s, &Msg::Done(short(results))).await?;
                 save()?;
             }
@@ -189,12 +185,10 @@ pub async fn answer(s: &mut Stream, mut side: Side, save: impl Fn() -> Result<()
                 });
                 let all: Vec<u32> = (0..items.len() as u32).collect();
                 send(s, &side, &items, &all).await?;
-                out.pushed += items.len() as u64;
             }
             Msg::Delete(paths) => {
                 let me = side.clone();
                 let results = busy(s, move || Ok(delete_all(&me, &paths))).await?;
-                out.deleted += results.iter().filter(|r| r.is_none()).count() as u64;
                 write(s, &Msg::Done(short(results))).await?;
             }
             Msg::Aside(path) => {
@@ -434,7 +428,6 @@ pub async fn drive(
         for (item, r) in batch.into_iter().zip(results) {
             match r {
                 None => {
-                    out.pushed += 1;
                     if let Some(k) = state.files.get_mut(&key(&item.path)) {
                         k.agreed = Some(item.hash);
                     }
@@ -462,7 +455,6 @@ pub async fn drive(
         for (item, r) in batch.into_iter().zip(results) {
             match r {
                 None => {
-                    out.pulled += 1;
                     agreed.push(item.path);
                 }
                 Some(e) => out.problems.push((item.path, e)),
@@ -485,7 +477,6 @@ pub async fn drive(
             Some(e) => out.problems.push((p, e)),
         }
     }
-    out.deleted += gone.len() as u64;
     for c in chunks(gone, String::len) {
         write(s, &Msg::Agree(c)).await?;
     }
@@ -495,7 +486,6 @@ pub async fn drive(
         for (p, r) in c.into_iter().zip(results) {
             match r {
                 None => {
-                    out.deleted += 1;
                     side.state.lock().unwrap().files.remove(&key(&p));
                 }
                 Some(e) if e == disk::NOT_EMPTY => out.again = true,

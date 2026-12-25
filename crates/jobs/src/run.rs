@@ -2,7 +2,6 @@
 //! output appears here, and files it created or changed come back.
 use crate::{
     project::{self, Entry, Files, Stamps},
-    remote::copy,
     task,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -10,13 +9,13 @@ use std::{
     collections::BTreeSet,
     fs,
     future::Future,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
 };
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
     sync::mpsc,
     task::JoinSet,
@@ -28,7 +27,7 @@ use usync_core::{
     sysinfo::SystemInfo,
     Home, Peer,
 };
-use usync_net::{client, frame, Stream};
+use usync_net::{client::Way, frame, Stream};
 
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
 /// Files up to this size pass through memory instead of being streamed.
@@ -67,8 +66,25 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + 
     tokio::task::spawn_blocking(f).await?
 }
 
+/// Copies exactly `bytes`, and fails when the other side stops moving.
+async fn copy(r: &mut (impl AsyncRead + Unpin), w: &mut (impl AsyncWrite + Unpin), mut bytes: u64) -> Result<()> {
+    let mut buf = vec![0; 256 * 1024];
+    while bytes > 0 {
+        let want = bytes.min(buf.len() as u64) as usize;
+        let step = async {
+            let n = r.read(&mut buf[..want]).await?;
+            ensure!(n > 0, "the transfer ended early");
+            w.write_all(&buf[..n]).await?;
+            Ok(n as u64)
+        };
+        bytes -= timeout(HEARTBEAT_LIMIT, step).await.context("the transfer stalled")??;
+    }
+    w.flush().await?;
+    Ok(())
+}
+
 /// Receives one file and puts it in place only when complete.
-async fn receive(s: &mut (impl tokio::io::AsyncRead + Unpin), to: &Path, size: u64) -> Result<()> {
+async fn receive(s: &mut (impl AsyncRead + Unpin), to: &Path, size: u64) -> Result<()> {
     let dir = to.parent().context("no folder")?;
     fs::create_dir_all(dir)?;
     let tmp = tempfile::Builder::new().prefix(".usync-").tempfile_in(dir)?;
@@ -80,7 +96,7 @@ async fn receive(s: &mut (impl tokio::io::AsyncRead + Unpin), to: &Path, size: u
 /// Agent side.
 pub async fn serve(home: &Home, s: &mut Stream, run: Run) -> Result<()> {
     let config = home.config()?;
-    ensure!(config.commands, "commands are not allowed there; run `usync commands on` on {}", config.name);
+    ensure!(config.helper, "HELPER_OFF: {} does not work for other PCs, turn it on there in Settings", config.name);
     ensure!(run.project.len() == 32 && run.project.bytes().all(|b| b.is_ascii_hexdigit()), "bad project id");
     let base = home.path().join("workspaces").join(&run.project);
     let root = base.join("files");
@@ -146,9 +162,9 @@ pub async fn serve(home: &Home, s: &mut Stream, run: Run) -> Result<()> {
 
     let (r, w) = (root.clone(), wanted.clone());
     let stamps = busy(s, blocking(move || Ok(project::stamps(&r, &w)))).await?;
-    if run.background {
-        let id = task::start(&base, lock, run, wanted, stamps)?;
-        return frame::write(s, &Reply::Task { id }).await;
+    if let Some(id) = run.task {
+        task::start(home, &base, lock, id, run.line, run.get, wanted, stamps)?;
+        return frame::write(s, &Reply::Ok).await;
     }
     println!("running for a paired PC: {}", run.line);
     let code = execute(s, &run.line, &root).await?;
@@ -295,59 +311,71 @@ impl std::fmt::Display for NotStarted {
     }
 }
 
-/// Client side. Returns the exit code of the command.
-pub async fn remote(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String]) -> Result<i32> {
-    remote_to(home, peer, root, line, get, &mut std::io::stdout()).await
+/// Where the client shows what happens.
+pub trait Screen: Send {
+    fn output(&mut self, b: &[u8]) -> Result<()>;
+    fn note(&mut self, n: Note);
 }
 
-pub(crate) async fn remote_to(
-    home: &Home,
-    peer: &Peer,
-    root: &Path,
-    line: &str,
-    get: &[String],
-    out: &mut (impl Write + Send),
-) -> Result<i32> {
-    let (mut s, sent) = send(home, peer, root, line, get, false).await?;
-    receive_back(&mut s, &sent, out).await
+pub enum Note<'a> {
+    /// The project is there. Only changed files had to be sent.
+    Sent { files: usize, of: usize, bytes: u64 },
+    /// This file was also changed here, so both versions are kept.
+    Kept { file: &'a str, other: &'a str },
+    /// So many changed files came back.
+    Received(u32),
 }
 
-/// Starts the command and returns its task number without waiting for it.
-pub async fn background(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String]) -> Result<String> {
-    let (mut s, sent) = send(home, peer, root, line, get, true).await?;
-    let Reply::Task { id } = next(&mut s).await? else { bail!("unexpected reply") };
-    task::remember(home, &id, &sent)?;
-    Ok(id)
-}
-
-/// What we need to know when the result comes back.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct Sent {
+/// A command and the project as it was sent, which is needed to place the
+/// result later.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Sent {
     root: PathBuf,
+    line: String,
     files: Files,
     get: Vec<String>,
 }
 
-async fn send(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String], background: bool) -> Result<(Stream, Sent)> {
+/// Reads the project.
+pub async fn prepare(root: &Path, line: &str, get: &[String]) -> Result<Sent> {
     let root = std::path::absolute(root)?;
-    let r = root.clone();
-    let files = blocking(move || project::scan(&r)).await?;
-    let mut id = blake3::Hasher::new();
-    id.update(home.identity()?.fingerprint().to_string().as_bytes());
-    id.update(root.to_string_lossy().to_lowercase().as_bytes());
+    ensure!(root.is_dir(), "FOLDER_GONE: {} is not a folder", root.display());
     let get: Vec<String> = get.iter().map(|g| g.replace('\\', "/").trim_end_matches('/').to_string()).collect();
     for g in &get {
         project::inside(&root, g)?;
     }
+    let r = root.clone();
+    let files = blocking(move || project::scan(&r)).await?;
+    Ok(Sent { root, line: line.into(), files, get })
+}
+
+/// Runs a command that ends with us. Returns its exit code.
+pub async fn remote(way: Way<'_>, peer: &Peer, sent: &Sent, screen: &mut impl Screen) -> Result<i32> {
+    let mut s = send(way, peer, sent, None, screen).await?;
+    receive_back(&mut s, sent, screen).await
+}
+
+/// Starts a command that goes on without us. See [`task::fetch`] for its result.
+pub async fn start(way: Way<'_>, peer: &Peer, sent: &Sent, id: &str, screen: &mut impl Screen) -> Result<()> {
+    let mut s = send(way, peer, sent, Some(id.into()), screen).await?;
+    ensure!(matches!(next(&mut s).await?, Reply::Ok), "unexpected reply");
+    Ok(())
+}
+
+async fn send(way: Way<'_>, peer: &Peer, sent: &Sent, task: Option<String>, screen: &mut impl Screen) -> Result<Stream> {
+    let Sent { root, line, files, get } = sent;
+    let mut id = blake3::Hasher::new();
+    id.update(way.home().identity()?.fingerprint().to_string().as_bytes());
+    id.update(root.to_string_lossy().to_lowercase().as_bytes());
     let run = Run {
         project: id.finalize().to_hex()[..32].to_string(),
-        line: line.into(),
+        line: line.clone(),
         files: files.len() as u32,
         get: get.clone(),
-        background,
+        task,
     };
-    let (mut s, _) = client::open(home, peer, OpenKind::Run(run)).await.context(NotStarted)?;
-    for (name, e) in &files {
+    let (mut s, _) = way.open(peer, OpenKind::Run(run)).await.context(NotStarted)?;
+    for (name, e) in files {
         frame::write(&mut s, &info(name, e)).await?;
     }
     let names: Vec<_> = files.iter().collect();
@@ -360,7 +388,7 @@ async fn send(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String],
         }
     }
     let total: u64 = need.iter().filter_map(|i| names.get(*i as usize)).map(|(_, e)| e.size).sum();
-    eprintln!("usync: {} (sent {} of {} files, {:.1} MB)", peer.name, need.len(), files.len(), total as f64 / 1e6);
+    screen.note(Note::Sent { files: need.len(), of: files.len(), bytes: total });
     // Small files are read ahead, because opening one often takes longer than
     // sending it.
     let mut queue = Vec::with_capacity(need.len());
@@ -392,12 +420,11 @@ async fn send(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String],
         }
     }
     s.flush().await?;
-    drop(names);
-    Ok((s, Sent { root, files, get }))
+    Ok(s)
 }
 
-pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, out: &mut (impl Write + Send)) -> Result<i32> {
-    let Sent { root, files, get } = sent;
+pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, screen: &mut impl Screen) -> Result<i32> {
+    let Sent { root, files, get, .. } = sent;
     let mut code = None;
     let mut received = 0;
     loop {
@@ -406,13 +433,12 @@ pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, out: &mut (impl Wr
                 ensure!(bytes <= 1 << 20, "too much output at once");
                 let mut buf = vec![0; bytes as usize];
                 timeout(HEARTBEAT_LIMIT, s.read_exact(&mut buf)).await.context("the other PC went silent")??;
-                out.write_all(&buf)?;
-                out.flush()?;
+                screen.output(&buf)?;
             }
             Reply::Exit { code: c } => code = Some(c),
             Reply::File(f) => {
                 let asked = get.iter().any(|g| f.path == *g || f.path.starts_with(&format!("{g}/")));
-                let to = place(root, &f, files.get(&f.path), asked)?;
+                let to = place(root, &f, files.get(&f.path), asked, screen)?;
                 receive(s, &to, f.size).await?;
                 received += 1;
             }
@@ -421,14 +447,14 @@ pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, out: &mut (impl Wr
         }
     }
     if received > 0 {
-        eprintln!("usync: {received} changed files received");
+        screen.note(Note::Received(received));
     }
     code.context("the other PC did not report a result")
 }
 
 /// Where a returned file goes. A file that was edited here in the meantime is
 /// kept, and the other version is saved next to it.
-fn place(root: &Path, f: &FileInfo, sent: Option<&Entry>, asked: bool) -> Result<PathBuf> {
+fn place(root: &Path, f: &FileInfo, sent: Option<&Entry>, asked: bool, screen: &mut impl Screen) -> Result<PathBuf> {
     let to = project::inside(root, &f.path)?;
     if asked || !to.exists() {
         return Ok(to);
@@ -439,11 +465,11 @@ fn place(root: &Path, f: &FileInfo, sent: Option<&Entry>, asked: bool) -> Result
     }
     let mut name = to.file_name().context("no name")?.to_os_string();
     name.push(".from-other-pc");
-    eprintln!("usync: {} was also changed here, saving the other version as {}", f.path, name.to_string_lossy());
+    screen.note(Note::Kept { file: &f.path, other: &name.to_string_lossy() });
     Ok(to.with_file_name(name))
 }
 
-pub(crate) async fn next(s: &mut Stream) -> Result<Reply> {
+async fn next(s: &mut Stream) -> Result<Reply> {
     loop {
         let reply = timeout(HEARTBEAT_LIMIT, frame::read::<Reply>(s))
             .await

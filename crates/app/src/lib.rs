@@ -1,20 +1,22 @@
 //! UltraSync with a window: what people normally use.
-pub mod doctor;
-mod jobs;
+mod doctor;
+mod download;
 mod server;
+mod tasks;
 pub mod tools;
-pub mod update;
+mod update;
 mod window;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+use serde_json::json;
 use usync_agent::Hub;
 use usync_core::{
     config::{read_json, write_json},
@@ -41,13 +43,13 @@ fn running_file(home: &Home) -> PathBuf {
     home.path().join("app.json")
 }
 
-/// Asks an already running UltraSync to show its window.
-fn show_running(home: &Home) -> bool {
+/// Gives a request to an already running UltraSync. False if there is none.
+fn tell_running(home: &Home, request: &serde_json::Value) -> bool {
     let Ok(Some(r)) = read_json::<Running>(&running_file(home)) else { return false };
     let ask = || -> std::io::Result<bool> {
         let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], r.port).into(), Duration::from_secs(1))?;
         s.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let body = r#"{"do":"show"}"#;
+        let body = request.to_string();
         write!(
             s,
             "POST /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-UltraSync: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -60,6 +62,28 @@ fn show_running(home: &Home) -> bool {
         Ok(&head[9..] == b"200")
     };
     ask().unwrap_or(false)
+}
+
+/// Sends files through the running UltraSync, which is started if needed.
+pub fn send(home: &Home, paths: &[PathBuf]) -> Result<()> {
+    let paths = paths.iter().map(std::path::absolute).collect::<std::io::Result<Vec<_>>>()?;
+    if let Some(p) = paths.iter().find(|p| !p.exists()) {
+        bail!("{} does not exist", p.display());
+    }
+    let request = json!({ "do": "send_here", "paths": paths });
+    if tell_running(home, &request) {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let app = Some(exe.with_file_name("UltraSync.exe")).filter(|p: &PathBuf| Path::exists(p)).unwrap_or(exe);
+    usync_core::job::detached(app).arg("--home").arg(home.path()).args(["app", "--hidden"]).spawn()?;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(250));
+        if tell_running(home, &request) {
+            return Ok(());
+        }
+    }
+    bail!("UltraSync does not start")
 }
 
 /// A window program has no console, so messages go to a file.
@@ -98,7 +122,7 @@ fn start_again() -> Result<()> {
 /// Runs until the user quits. Must be called on the first thread, outside of
 /// any tokio runtime.
 pub fn run(home: Home, options: Options) -> Result<()> {
-    if show_running(&home) {
+    if tell_running(&home, &json!({ "do": "show" })) {
         println!("UltraSync is already running.");
         return Ok(());
     }

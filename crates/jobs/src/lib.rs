@@ -1,9 +1,4 @@
-//! Work on both PCs: batches of files, and commands in a project folder.
-pub mod map;
-pub mod parts;
-pub mod program;
+//! Commands that run in a copy of a project on the other PC.
 mod project;
-pub mod remote;
 pub mod run;
 pub mod task;
-pub mod video;
