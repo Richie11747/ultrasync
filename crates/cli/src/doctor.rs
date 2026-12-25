@@ -1,4 +1,4 @@
-use crate::lang::t;
+use usync_core::lang::t;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use usync_core::sysinfo::SystemInfo;
@@ -46,7 +46,7 @@ pub fn run() -> Result<()> {
     if let Err(e) = usync_ai::engine::check_runtime() {
         println!("  ! {e}");
     }
-    let out = std::process::Command::new("powershell.exe")
+    let out = usync_core::job::command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .output()
         .context("starting PowerShell")?;

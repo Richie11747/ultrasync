@@ -96,7 +96,7 @@ pub async fn run(home: &Home, o: Options, port: u16) -> Result<()> {
     let h = home.clone();
     let dir = tokio::task::spawn_blocking(move || engine::ensure(&h)).await??;
     let log = worker::log_file(home, "llama-server.log")?;
-    let mut cmd = Command::new(dir.join("llama-server.exe"));
+    let mut cmd = Command::from(usync_core::job::command(dir.join("llama-server.exe")));
     cmd.arg("--model").arg(&path);
     cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--ctx-size", &o.context.to_string()]);
     if let Some(d) = &o.draft {

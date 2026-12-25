@@ -73,7 +73,7 @@ pub async fn hardware_encoder(ffmpeg: &Path) -> Option<&'static str> {
         .get_or_init(|| async {
             for e in ["h264_nvenc", "h264_qsv", "h264_amf"] {
                 let test = format!("-v error -f lavfi -i color=size=640x360:rate=30 -frames:v 10 -pix_fmt nv12 -c:v {e} -f null -");
-                let status = Command::new(ffmpeg)
+                let status = Command::from(usync_core::job::command(ffmpeg))
                     .args(test.split(' '))
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -134,13 +134,13 @@ async fn run_once(program: &Path, args: &[String], input: &Path, output: &Path, 
     let args = args.iter().map(|a| {
         a.replace("{in}", &input.to_string_lossy()).replace("{out}", &output.to_string_lossy())
     });
-    let status = Command::new(program)
+    let status = Command::from(usync_core::job::command(program))
         .args(args)
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out)
         // The PC stays usable while it works.
-        .creation_flags(BELOW_NORMAL_PRIORITY_CLASS)
+        .creation_flags(BELOW_NORMAL_PRIORITY_CLASS | usync_core::job::no_window())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("starting {}", program.display()))?

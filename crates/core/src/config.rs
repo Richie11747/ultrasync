@@ -9,6 +9,9 @@ use std::{
 pub const DEFAULT_PORT: u16 = 47800;
 pub const DEFAULT_PAIR_PORT: u16 = 47801;
 
+/// Held while the peers file is changed.
+static PEERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The directory holding this device's identity, configuration and peers.
 #[derive(Clone, Debug)]
 pub struct Home(PathBuf);
@@ -25,6 +28,12 @@ pub struct Config {
     pub programs: BTreeMap<String, PathBuf>,
     /// Whether paired PCs may run any command here. Off by default.
     pub commands: bool,
+    /// Whether to share the clipboard with paired PCs. Off by default.
+    pub clipboard: bool,
+    /// Whether paired PCs may send files into `inbox`.
+    pub receive: bool,
+    /// Folder for received files, or none for `Downloads\\UltraSync`.
+    pub inbox: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -35,6 +44,18 @@ impl Default for Config {
             pair_port: DEFAULT_PAIR_PORT,
             programs: BTreeMap::new(),
             commands: false,
+            clipboard: false,
+            receive: true,
+            inbox: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn inbox(&self) -> Result<PathBuf> {
+        match &self.inbox {
+            Some(d) => Ok(d.clone()),
+            None => Ok(crate::paths::downloads().context("no Downloads folder")?.join("UltraSync")),
         }
     }
 }
@@ -89,14 +110,38 @@ impl Home {
 
     /// Adds a peer, replacing any entry with the same fingerprint.
     pub fn save_peer(&self, peer: Peer) -> Result<()> {
+        let _guard = PEERS.lock().unwrap();
         let mut peers = self.peers()?;
         peers.retain(|p| p.fingerprint != peer.fingerprint);
         peers.push(peer);
         write_json(&self.0.join("peers.json"), &peers)
     }
 
+    /// Remembers a new address, unless the peer was removed in the meantime.
+    pub fn move_peer(&self, who: Fingerprint, addr: &str) -> Result<()> {
+        let _guard = PEERS.lock().unwrap();
+        let mut peers = self.peers()?;
+        match peers.iter_mut().find(|p| p.fingerprint == who) {
+            Some(p) if p.addr != addr => p.addr = addr.into(),
+            _ => return Ok(()),
+        }
+        write_json(&self.0.join("peers.json"), &peers)
+    }
+
+    /// Changes the settings and saves them.
+    pub fn change_config(&self, change: impl FnOnce(&mut Config)) -> Result<Config> {
+        // Several parts of the program change settings at the same time.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap();
+        let mut config = self.config()?;
+        change(&mut config);
+        self.save_config(&config)?;
+        Ok(config)
+    }
+
     /// Removes peers by name or fingerprint and returns how many were removed.
     pub fn remove_peer(&self, who: &str) -> Result<usize> {
+        let _guard = PEERS.lock().unwrap();
         let mut peers = self.peers()?;
         let before = peers.len();
         peers.retain(|p| !p.name.eq_ignore_ascii_case(who) && p.fingerprint.to_string() != who);
@@ -105,7 +150,8 @@ impl Home {
     }
 }
 
-pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+/// `None` if the file does not exist.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read(path) {
         Ok(b) => serde_json::from_slice(&b)
             .map(Some)
@@ -116,8 +162,10 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 }
 
 /// Writes through a temporary file so that a crash never leaves half a file.
-pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)
         .with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))

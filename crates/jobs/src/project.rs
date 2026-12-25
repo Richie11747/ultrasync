@@ -1,10 +1,7 @@
-//! The files of a project, and copying them between the PCs safely.
-use anyhow::{bail, ensure, Context, Result};
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Component, Path, PathBuf},
-};
+//! The files of a project.
+use anyhow::{ensure, Context, Result};
+use std::{collections::BTreeMap, fs, path::Path};
+pub use usync_core::paths::inside;
 
 /// Never copied: large, and rebuilt by the tools on each PC. They stay in place
 /// on the other PC, so its next build is quick.
@@ -93,44 +90,9 @@ pub fn entry(path: &Path) -> Result<Entry> {
     read().with_context(|| format!("reading {}", path.display()))
 }
 
-/// Turns a path sent by the other PC into one inside `root`, or refuses it.
-pub fn inside(root: &Path, name: &str) -> Result<PathBuf> {
-    let rel = Path::new(name);
-    let plain = rel.components().all(|c| match c {
-        Component::Normal(n) => {
-            let n = n.to_string_lossy();
-            !n.contains(':') && !n.ends_with(['.', ' ']) && !n.eq_ignore_ascii_case(".git")
-        }
-        _ => false,
-    });
-    ensure!(plain && !name.is_empty(), "refusing the path {name:?}");
-    // A link inside the project must not lead out of it.
-    let mut dir = root.join(rel);
-    while dir.pop() && dir != root {
-        if let Ok(m) = fs::symlink_metadata(&dir) {
-            use std::os::windows::fs::MetadataExt;
-            const REPARSE_POINT: u32 = 0x400;
-            if m.file_attributes() & REPARSE_POINT != 0 {
-                bail!("refusing {name:?}, a folder in it is a link");
-            }
-        }
-    }
-    Ok(root.join(rel))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn paths_cannot_leave_the_project() {
-        let root = Path::new("C:\\p");
-        for bad in ["", "../x", "a/../../x", "/x", "C:/x", "C:x", "\\\\srv\\s\\x", "a:stream", ".git/hooks/pre-commit", "a/.GIT/config", ".git./x", "x "] {
-            assert!(inside(root, bad).is_err(), "{bad}");
-        }
-        assert_eq!(inside(root, "a/b.txt").unwrap(), Path::new("C:\\p\\a\\b.txt"));
-        assert!(inside(root, ".gitignore").is_ok());
-    }
 
     #[test]
     fn scan_leaves_out_ignored_files() {

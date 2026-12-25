@@ -3,11 +3,26 @@ use std::{io::Error, mem::size_of, ptr::null};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::{
+        Console::GetConsoleWindow,
         JobObjects::*,
         Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED},
-        Threading::GetCurrentProcess,
+        Threading::{GetCurrentProcess, CREATE_NO_WINDOW},
     },
 };
+
+/// A command that does not open a black window when we have none ourselves.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(program);
+    c.creation_flags(no_window());
+    c
+}
+
+/// Creation flags for [`command`], for callers that need further ones.
+pub fn no_window() -> u32 {
+    // SAFETY: no arguments.
+    if unsafe { GetConsoleWindow() }.is_null() { CREATE_NO_WINDOW } else { 0 }
+}
 
 /// Makes Windows end all our child processes when this process ends for any
 /// reason, including a crash, so that no engine keeps gigabytes of memory.

@@ -31,7 +31,7 @@ pub async fn start(home: &Home) -> Result<Worker> {
     let dir = tokio::task::spawn_blocking(move || engine::ensure(&h)).await??;
     let port = free_port().await?;
     let log = log_file(home, &format!("worker-{port}.log"))?;
-    let mut child = Command::new(dir.join("ggml-rpc-server.exe"))
+    let mut child = Command::from(usync_core::job::command(dir.join("ggml-rpc-server.exe")))
         .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--cache"])
         .env("LLAMA_CACHE", home.path().join("cache"))
         .stdin(Stdio::null())

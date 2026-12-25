@@ -16,16 +16,14 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
     sync::Notify,
     time::timeout,
 };
-use tokio_rustls::server::TlsStream;
 use usync_core::{
     protocol::{OpenKind, Reply, Run, TaskInfo, TaskState, HEARTBEAT_LIMIT},
     Home, Peer,
 };
-use usync_net::{client, frame};
+use usync_net::{client, frame, Stream};
 
 /// A command that prints without end must not fill the disk.
 const MAX_LOG: u64 = 50_000_000;
@@ -201,7 +199,7 @@ pub async fn cancel(home: &Home, id: &str) -> Result<()> {
 }
 
 /// Agent side of fetching: output from the start, live until the end, then files.
-pub async fn result(home: &Home, s: &mut TlsStream<TcpStream>, id: &str) -> Result<()> {
+pub async fn result(home: &Home, s: &mut Stream, id: &str) -> Result<()> {
     let (base, _) = find(home, id)?;
     frame::write(s, &Reply::Ok).await?;
     let mut log = fs::File::open(base.join("task.log"))?;

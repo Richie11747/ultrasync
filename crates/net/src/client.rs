@@ -1,4 +1,4 @@
-use crate::{discovery, frame, tls};
+use crate::{discovery, frame, tls, Stream};
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 use tokio::{net::TcpStream, time::timeout};
@@ -9,8 +9,6 @@ use usync_core::{
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub type Stream = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// Opens an authenticated connection to a paired device.
 ///
@@ -24,7 +22,7 @@ pub async fn connect(home: &Home, peer: &Peer) -> Result<Stream> {
     let found = discovery::find_agent(peer.fingerprint, Duration::from_secs(3)).await?;
     for addr in found.iter().filter(|a| a.to_string() != peer.addr) {
         if let Ok(s) = connect_addr(home, peer, &addr.to_string()).await {
-            home.save_peer(Peer { addr: addr.to_string(), ..peer.clone() })?;
+            home.move_peer(peer.fingerprint, &addr.to_string())?;
             return Ok(s);
         }
     }
@@ -41,16 +39,20 @@ async fn connect_addr(home: &Home, peer: &Peer, addr: &str) -> Result<Stream> {
         .await
         .context("TLS handshake timed out")?
         .context("TLS handshake failed")
+        .map(Stream::from)
 }
 
 /// Connects and starts a stream of the given kind.
 pub async fn open(home: &Home, peer: &Peer, kind: OpenKind) -> Result<(Stream, Reply)> {
+    start(connect(home, peer).await?, &peer.name, kind).await
+}
+
+pub(crate) async fn start(mut s: Stream, name: &str, kind: OpenKind) -> Result<(Stream, Reply)> {
     // Starting a worker may first download the engine on the other PC.
     let limit = match kind {
         OpenKind::Worker { .. } => Duration::from_secs(600),
         _ => Duration::from_secs(30),
     };
-    let mut s = connect(home, peer).await?;
     frame::write(&mut s, &Open { version: PROTOCOL_VERSION, kind }).await?;
     // In TLS 1.3 the client only learns here whether the server accepted it.
     let reply = timeout(limit, frame::read::<Reply>(&mut s))
@@ -58,7 +60,7 @@ pub async fn open(home: &Home, peer: &Peer, kind: OpenKind) -> Result<(Stream, R
         .context("the peer did not reply")?
         .context("the peer closed the connection (is this device still paired there, and is usync up to date on both?)")?;
     if let Reply::Error(e) = reply {
-        bail!("{} refused: {e}", peer.name);
+        bail!("{name} refused: {e}");
     }
     Ok((s, reply))
 }

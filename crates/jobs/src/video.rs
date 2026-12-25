@@ -15,7 +15,7 @@ pub struct Options {
 }
 
 async fn tool(name: &str, args: &[&OsStr]) -> Result<String> {
-    let out = Command::new(program::find(name)?).args(args).kill_on_drop(true).output().await?;
+    let out = Command::from(usync_core::job::command(program::find(name)?)).args(args).kill_on_drop(true).output().await?;
     let err = String::from_utf8_lossy(&out.stderr);
     ensure!(out.status.success(), "{name} failed: {}", err.trim());
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())

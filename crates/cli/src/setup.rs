@@ -1,11 +1,9 @@
 //! Prepares a PC in one go, and starts the agent with Windows if wanted.
 use crate::{
-    lang::{is_yes, t},
     menu::{ask, elevate_firewall, powershell},
 };
 use anyhow::{ensure, Context, Result};
-use std::process::Command;
-use usync_core::Home;
+use usync_core::{lang::{is_yes, t}, Home};
 use usync_jobs::program;
 
 /// Enter means yes.
@@ -67,7 +65,7 @@ fn install(id: &str, name: &str, present: impl Fn() -> bool) -> Result<()> {
     if !yes(&format!("{} {name}?", t("Install with winget and accept the license of", "Nainštalovať cez winget a prijať licenciu:")))? {
         return Ok(());
     }
-    let status = Command::new("winget.exe")
+    let status = usync_core::job::command("winget.exe")
         .args(["install", "--exact", "--id", id, "--source", "winget"])
         .args(["--accept-source-agreements", "--accept-package-agreements"])
         .status();

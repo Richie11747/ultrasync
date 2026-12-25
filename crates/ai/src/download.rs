@@ -5,7 +5,6 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub fn system32(exe: &str) -> PathBuf {
@@ -14,7 +13,7 @@ pub fn system32(exe: &str) -> PathBuf {
 }
 
 pub fn get_text(url: &str) -> Result<String> {
-    let out = Command::new(system32("curl.exe"))
+    let out = usync_core::job::command(system32("curl.exe"))
         .args(["-fsSL", "--proto", "=https", "--max-time", "60", url])
         .output()
         .context("starting curl")?;
@@ -30,7 +29,7 @@ pub fn verified(url: &str, target: &Path, sha256: &str) -> Result<()> {
     let part = PathBuf::from(part);
     // Finished earlier, but not yet renamed.
     if !(part.exists() && hash(&part)? == sha256) {
-        let ok = Command::new(system32("curl.exe"))
+        let ok = usync_core::job::command(system32("curl.exe"))
             .args(["-fL", "-#", "--proto", "=https", "--retry", "3", "-C", "-", "-o"])
             .arg(&part)
             .arg(url)

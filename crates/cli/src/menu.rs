@@ -1,11 +1,11 @@
 //! Shown when usync.exe is started without a command, e.g. by double click.
 //! Each choice runs the normal command in a child process.
-use crate::lang::{is_yes, t};
+use usync_core::lang::{is_yes, t};
 use anyhow::{Context, Result};
 use std::{
     io::Write,
     path::Path,
-    process::{Command, ExitStatus},
+    process::ExitStatus,
 };
 
 const FIREWALL: &str = include_str!("../../../scripts/allow-firewall.ps1");
@@ -79,7 +79,7 @@ pub async fn run(home: &Path) -> Result<()> {
 /// Returns false for an unknown choice.
 fn choose(home: &Path, choice: &str) -> Result<bool> {
     let usync = |args: &[&str]| -> Result<ExitStatus> {
-        Command::new(std::env::current_exe()?).arg("--home").arg(home).args(args).status().context("starting usync")
+        usync_core::job::command(std::env::current_exe()?).arg("--home").arg(home).args(args).status().context("starting usync")
     };
     let line = |en, sk| -> Result<String> { Ok(ask(t(en, sk))?.unwrap_or_default()) };
     match choice {
@@ -168,7 +168,7 @@ pub fn ask(prompt: &str) -> Result<Option<String>> {
 }
 
 pub fn powershell(command: &str) -> Result<ExitStatus> {
-    Command::new("powershell.exe")
+    usync_core::job::command("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command])
         // Passed as a variable, so that no path can break the quoting.
         .env("USYNC_EXE", std::env::current_exe()?)

@@ -1,0 +1,334 @@
+//! One lasting connection to each paired PC while both programs run.
+//!
+//! It shows who is online, carries short [`Note`]s, and gives a way to reach a
+//! PC whose firewall lets nobody in: that PC is asked to connect to us, and the
+//! roles on the new connection are then swapped.
+use crate::{client, frame, Stream};
+use anyhow::{ensure, Context, Result};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot, Notify},
+    time::{interval, sleep, timeout},
+};
+use usync_core::{
+    config::{read_json, write_json},
+    protocol::{Note, Open, OpenKind, Reply, Stats, HEARTBEAT, HEARTBEAT_LIMIT, PROTOCOL_VERSION},
+    sysinfo::{macs, Monitor, SystemInfo},
+    Fingerprint, Home, Peer,
+};
+
+const SEEN: &str = "seen.json";
+const RETRY_FIRST: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+const REVERSE_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Up(Fingerprint),
+    Down(Fingerprint),
+    /// Everything except `Stats` and `Reverse`, which are handled here.
+    Note(Fingerprint, Note),
+}
+
+struct Live {
+    id: u64,
+    notes: mpsc::Sender<Note>,
+    /// The other PC started this connection, so we do not know whether we could.
+    accepted: bool,
+    stats: Option<Stats>,
+}
+
+type Handler = Box<dyn Fn(Stream, Fingerprint) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+pub struct Links {
+    home: Home,
+    /// Usually one link per PC. Two if both connected at the same moment, which is harmless.
+    live: Mutex<HashMap<Fingerprint, Vec<Live>>>,
+    waiting: Mutex<HashMap<u64, (Fingerprint, oneshot::Sender<Stream>)>>,
+    errors: Mutex<HashMap<Fingerprint, String>>,
+    events: broadcast::Sender<Event>,
+    handler: OnceLock<Handler>,
+    ids: AtomicU64,
+    retry: Notify,
+    system: Mutex<Option<SystemInfo>>,
+    seen: Mutex<HashMap<String, Stats>>,
+}
+
+impl Links {
+    pub fn new(home: Home) -> Arc<Self> {
+        let seen = read_json(&home.path().join(SEEN)).ok().flatten().unwrap_or_default();
+        Arc::new(Self {
+            home,
+            live: Default::default(),
+            waiting: Default::default(),
+            errors: Default::default(),
+            events: broadcast::channel(256).0,
+            handler: OnceLock::new(),
+            ids: AtomicU64::new(1),
+            retry: Notify::new(),
+            system: Default::default(),
+            seen: Mutex::new(seen),
+        })
+    }
+
+    /// Sets what serves a connection on which the other PC became the client.
+    pub fn on_stream(&self, h: Handler) {
+        let _ = self.handler.set(h);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    /// Latest numbers from a connected PC, `None` if it is offline.
+    pub fn stats(&self, who: Fingerprint) -> Option<Stats> {
+        self.live.lock().unwrap().get(&who)?.iter().find_map(|l| l.stats.clone())
+    }
+
+    /// The last numbers from a PC that may be offline now.
+    pub fn last_seen(&self, who: Fingerprint) -> Option<Stats> {
+        self.seen.lock().unwrap().get(&who.to_string()).cloned()
+    }
+
+    fn remember(&self, who: Fingerprint, s: &Stats) {
+        let mut seen = self.seen.lock().unwrap();
+        let old = seen.insert(who.to_string(), s.clone());
+        // The rest changes all the time and is not worth writing.
+        if old.is_none_or(|o| (o.name, o.macs) != (s.name.clone(), s.macs.clone())) {
+            let _ = write_json(&self.home.path().join(SEEN), &*seen);
+        }
+    }
+
+    pub fn online(&self, who: Fingerprint) -> bool {
+        self.live.lock().unwrap().contains_key(&who)
+    }
+
+    /// Why the last attempt to reach this PC failed.
+    pub fn error(&self, who: Fingerprint) -> Option<String> {
+        self.errors.lock().unwrap().get(&who).cloned()
+    }
+
+    /// Latest numbers of this PC.
+    pub fn system(&self) -> Option<SystemInfo> {
+        self.system.lock().unwrap().clone()
+    }
+
+    /// Tries to reach offline PCs now instead of at the next planned time.
+    pub fn retry_now(&self) {
+        self.retry.notify_waiters();
+    }
+
+    /// Sends a note. False if the PC is offline.
+    pub fn note(&self, who: Fingerprint, note: Note) -> bool {
+        self.live.lock().unwrap().get(&who).is_some_and(|v| v.last().is_some_and(|l| l.notes.try_send(note).is_ok()))
+    }
+
+    /// Like [`client::open`], but also works when only the other PC can connect.
+    pub async fn open(&self, peer: &Peer, kind: OpenKind) -> Result<(Stream, Reply)> {
+        // If the only link was started by the other PC, we may be unable to reach it.
+        let only_back = self.live.lock().unwrap().get(&peer.fingerprint).is_some_and(|v| v.iter().all(|l| l.accepted));
+        if !only_back {
+            return client::open(&self.home, peer, kind).await;
+        }
+        let token = random()?;
+        let (tx, rx) = oneshot::channel();
+        self.waiting.lock().unwrap().insert(token, (peer.fingerprint, tx));
+        self.note(peer.fingerprint, Note::Reverse { token });
+        let stream = timeout(REVERSE_TIMEOUT, rx).await;
+        self.waiting.lock().unwrap().remove(&token);
+        let stream = stream.context("the other PC did not connect back")??;
+        client::start(stream, &peer.name, kind).await
+    }
+
+    /// Server side of `OpenKind::Reverse`.
+    pub async fn accept_reverse(&self, mut s: Stream, from: Fingerprint, token: u64) -> Result<()> {
+        let waiting = {
+            let mut w = self.waiting.lock().unwrap();
+            if w.get(&token).is_some_and(|(who, _)| *who == from) { w.remove(&token) } else { None }
+        };
+        let (_, tx) = waiting.context("nobody waits for this connection")?;
+        frame::write(&mut s, &Reply::Ok).await?;
+        let _ = tx.send(s);
+        Ok(())
+    }
+
+    /// Server side of `OpenKind::Link`.
+    pub async fn accept_link(self: &Arc<Self>, mut s: Stream, from: Fingerprint) -> Result<()> {
+        frame::write(&mut s, &Reply::Ok).await?;
+        // The address may have changed since pairing.
+        if let Ok(ip) = s.get_ref().0.peer_addr().map(|a| a.ip()) {
+            let known = self.home.peers()?.into_iter().find(|p| p.fingerprint == from);
+            if let Some(Ok(mut addr)) = known.map(|p| p.addr.parse::<std::net::SocketAddr>()) {
+                addr.set_ip(ip);
+                self.home.move_peer(from, &addr.to_string())?;
+            }
+        }
+        self.live_until_gone(s, from, true).await
+    }
+
+    /// Measures this PC and keeps links to all paired PCs. Never returns.
+    pub async fn run(self: Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let mut m = Monitor::default();
+            loop {
+                std::thread::sleep(Duration::from_millis(1500));
+                *me.system.lock().unwrap() = Some(m.sample());
+            }
+        });
+        let running: Arc<Mutex<HashSet<Fingerprint>>> = Default::default();
+        let mut tick = interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            for p in self.home.peers().unwrap_or_default() {
+                if running.lock().unwrap().insert(p.fingerprint) {
+                    let (me, running) = (self.clone(), running.clone());
+                    tokio::spawn(async move {
+                        me.keep(p.fingerprint).await;
+                        running.lock().unwrap().remove(&p.fingerprint);
+                        me.errors.lock().unwrap().remove(&p.fingerprint);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Reconnects to one PC until it is unpaired.
+    async fn keep(self: &Arc<Self>, who: Fingerprint) {
+        let mut wait = RETRY_FIRST;
+        loop {
+            let Some(peer) = self.home.peers().unwrap_or_default().into_iter().find(|p| p.fingerprint == who) else { return };
+            if !self.online(who) {
+                match client::open(&self.home, &peer, OpenKind::Link).await {
+                    Ok((s, _)) => {
+                        wait = RETRY_FIRST;
+                        self.errors.lock().unwrap().remove(&who);
+                        let _ = self.live_until_gone(s, who, false).await;
+                    }
+                    Err(e) => {
+                        self.errors.lock().unwrap().insert(who, format!("{e:#}"));
+                        wait = (wait * 2).min(RETRY_MAX);
+                    }
+                }
+            }
+            tokio::select! {
+                _ = sleep(wait) => {}
+                _ = self.retry.notified() => {}
+            }
+        }
+    }
+
+    fn my_stats(&self) -> Option<Note> {
+        let system = self.system()?;
+        let c = self.home.config().ok()?;
+        Some(Note::Stats(Box::new(Stats {
+            name: c.name,
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            system,
+            commands: c.commands,
+            clipboard: c.clipboard,
+            receive: c.receive,
+            macs: macs(),
+        })))
+    }
+
+    async fn live_until_gone(self: &Arc<Self>, s: Stream, who: Fingerprint, accepted: bool) -> Result<()> {
+        let id = self.ids.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::channel(64);
+        let first = {
+            let mut live = self.live.lock().unwrap();
+            let links = live.entry(who).or_default();
+            links.push(Live { id, notes: tx, accepted, stats: None });
+            links.len() == 1
+        };
+        self.errors.lock().unwrap().remove(&who);
+        if first {
+            let _ = self.events.send(Event::Up(who));
+        }
+        let (mut r, mut w) = tokio::io::split(s);
+        let send = async {
+            let mut tick = interval(HEARTBEAT);
+            loop {
+                let note = tokio::select! {
+                    n = rx.recv() => n.context("the link was dropped")?,
+                    _ = tick.tick() => match self.my_stats() {
+                        Some(n) => n,
+                        // Not measured yet, try again soon.
+                        None => { tick.reset_after(Duration::from_millis(300)); continue }
+                    },
+                };
+                timeout(HEARTBEAT_LIMIT, frame::write(&mut w, &note)).await.context("the other PC went silent")??;
+            }
+        };
+        let receive = async {
+            loop {
+                let note: Note = timeout(HEARTBEAT_LIMIT, frame::read(&mut r)).await.context("the other PC went silent")??;
+                // Unpairing must take effect on connections that are open too.
+                ensure!(self.home.peers()?.iter().any(|p| p.fingerprint == who), "no longer paired");
+                match note {
+                    Note::Stats(s) => {
+                        self.remember(who, &s);
+                        let mut live = self.live.lock().unwrap();
+                        if let Some(l) = live.get_mut(&who).and_then(|v| v.iter_mut().find(|l| l.id == id)) {
+                            l.stats = Some(*s);
+                        }
+                    }
+                    Note::Reverse { token } => {
+                        let me = self.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = me.connect_back(who, token).await {
+                                eprintln!("connecting back failed: {e:#}");
+                            }
+                        });
+                    }
+                    n => {
+                        let _ = self.events.send(Event::Note(who, n));
+                    }
+                }
+            }
+        };
+        let result: Result<()> = tokio::select! { r = send => r, r = receive => r };
+        let mut live = self.live.lock().unwrap();
+        let links = live.entry(who).or_default();
+        links.retain(|l| l.id != id);
+        if links.is_empty() {
+            live.remove(&who);
+            let _ = self.events.send(Event::Down(who));
+        }
+        result
+    }
+
+    async fn connect_back(&self, who: Fingerprint, token: u64) -> Result<()> {
+        let peer = self.home.peers()?.into_iter().find(|p| p.fingerprint == who).context("no longer paired")?;
+        let (s, _) = client::open(&self.home, &peer, OpenKind::Reverse { token }).await?;
+        let handler = self.handler.get().context("nothing serves connections here")?;
+        handler(s, who).await;
+        Ok(())
+    }
+}
+
+/// Reads the first frame of a connection and checks the version.
+pub fn check(open: Open) -> Result<OpenKind> {
+    ensure!(
+        open.version == PROTOCOL_VERSION,
+        "protocol {} here, {} there; update UltraSync on both PCs",
+        PROTOCOL_VERSION,
+        open.version
+    );
+    Ok(open.kind)
+}
+
+fn random() -> Result<u64> {
+    let mut b = [0; 8];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    Ok(u64::from_le_bytes(b))
+}

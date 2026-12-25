@@ -1,5 +1,4 @@
 mod doctor;
-mod lang;
 mod menu;
 mod serve;
 mod setup;
@@ -15,6 +14,7 @@ use std::{
 };
 use tokio::net::TcpListener;
 use usync_core::{
+    lang,
     protocol::{OpenKind, Reply, TaskInfo, TaskState},
     sysinfo::SystemInfo,
     Home, Peer,

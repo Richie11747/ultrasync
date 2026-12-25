@@ -17,20 +17,18 @@ use std::{
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
     process::Command,
     sync::mpsc,
     task::JoinSet,
     time::{interval, timeout},
 };
-use tokio_rustls::server::TlsStream;
 use usync_core::{
     job::Group,
     protocol::{FileInfo, OpenKind, Reply, Run, HEARTBEAT, HEARTBEAT_LIMIT},
     sysinfo::SystemInfo,
     Home, Peer,
 };
-use usync_net::{client, frame};
+use usync_net::{client, frame, Stream};
 
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
 /// Files up to this size pass through memory instead of being streamed.
@@ -45,7 +43,7 @@ fn info(path: &str, e: &Entry) -> FileInfo {
 }
 
 fn shell(line: &str, dir: &Path) -> Command {
-    let mut c = Command::new("cmd.exe");
+    let mut c = Command::from(usync_core::job::command("cmd.exe"));
     // With /s, cmd removes exactly the outer quotes and keeps the rest as typed.
     c.args(["/d", "/s", "/c"]).raw_arg(format!("\"{line}\"")).current_dir(dir).kill_on_drop(true);
     c
@@ -53,7 +51,7 @@ fn shell(line: &str, dir: &Path) -> Command {
 
 /// Waits for `work` while telling the client that we are alive. Fails if the
 /// client leaves, which ends the work.
-pub(crate) async fn busy<T>(s: &mut TlsStream<TcpStream>, work: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn busy<T>(s: &mut Stream, work: impl Future<Output = Result<T>>) -> Result<T> {
     let mut work = std::pin::pin!(work);
     let mut tick = interval(HEARTBEAT);
     loop {
@@ -80,7 +78,7 @@ async fn receive(s: &mut (impl tokio::io::AsyncRead + Unpin), to: &Path, size: u
 }
 
 /// Agent side.
-pub async fn serve(home: &Home, s: &mut TlsStream<TcpStream>, run: Run) -> Result<()> {
+pub async fn serve(home: &Home, s: &mut Stream, run: Run) -> Result<()> {
     let config = home.config()?;
     ensure!(config.commands, "commands are not allowed there; run `usync commands on` on {}", config.name);
     ensure!(run.project.len() == 32 && run.project.bytes().all(|b| b.is_ascii_hexdigit()), "bad project id");
@@ -161,7 +159,7 @@ pub async fn serve(home: &Home, s: &mut TlsStream<TcpStream>, run: Run) -> Resul
 
 /// Sends the exit code and every file that differs from what was received.
 pub(crate) async fn send_back(
-    s: &mut TlsStream<TcpStream>,
+    s: &mut Stream,
     base: &Path,
     wanted: &Files,
     stamps: Stamps,
@@ -224,7 +222,7 @@ impl Running {
         let child = {
             let mut c = shell(line, dir);
             c.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
-            c.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+            c.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | usync_core::job::no_window());
             c.spawn().context("starting cmd.exe")?
             // Dropping the command closes our copies of the pipe's writing end.
         };
@@ -265,14 +263,14 @@ impl Running {
     }
 }
 
-pub(crate) async fn send_output(s: &mut TlsStream<TcpStream>, b: &[u8]) -> Result<()> {
+pub(crate) async fn send_output(s: &mut Stream, b: &[u8]) -> Result<()> {
     frame::write(s, &Reply::Output { bytes: b.len() as u64 }).await?;
     s.write_all(b).await?;
     s.flush().await?;
     Ok(())
 }
 
-async fn execute(s: &mut TlsStream<TcpStream>, line: &str, dir: &Path) -> Result<i32> {
+async fn execute(s: &mut Stream, line: &str, dir: &Path) -> Result<i32> {
     let mut running = Running::start(line, dir)?;
     let mut tick = interval(HEARTBEAT);
     loop {
@@ -330,7 +328,7 @@ pub(crate) struct Sent {
     get: Vec<String>,
 }
 
-async fn send(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String], background: bool) -> Result<(client::Stream, Sent)> {
+async fn send(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String], background: bool) -> Result<(Stream, Sent)> {
     let root = std::path::absolute(root)?;
     let r = root.clone();
     let files = blocking(move || project::scan(&r)).await?;
@@ -398,7 +396,7 @@ async fn send(home: &Home, peer: &Peer, root: &Path, line: &str, get: &[String],
     Ok((s, Sent { root, files, get }))
 }
 
-pub(crate) async fn receive_back(s: &mut client::Stream, sent: &Sent, out: &mut (impl Write + Send)) -> Result<i32> {
+pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, out: &mut (impl Write + Send)) -> Result<i32> {
     let Sent { root, files, get } = sent;
     let mut code = None;
     let mut received = 0;
@@ -445,7 +443,7 @@ fn place(root: &Path, f: &FileInfo, sent: Option<&Entry>, asked: bool) -> Result
     Ok(to.with_file_name(name))
 }
 
-pub(crate) async fn next(s: &mut client::Stream) -> Result<Reply> {
+pub(crate) async fn next(s: &mut Stream) -> Result<Reply> {
     loop {
         let reply = timeout(HEARTBEAT_LIMIT, frame::read::<Reply>(s))
             .await

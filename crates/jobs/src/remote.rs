@@ -5,15 +5,13 @@ use std::path::Path;
 use tokio::{
     fs::File,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
     time::{interval, timeout},
 };
-use tokio_rustls::server::TlsStream;
 use usync_core::{
     protocol::{Job, OpenKind, Reply, HEARTBEAT, HEARTBEAT_LIMIT},
     Home, Peer,
 };
-use usync_net::{client, frame};
+use usync_net::{client, frame, Stream};
 
 /// Copies exactly `bytes`, and fails when the other side stops moving.
 pub(crate) async fn copy(r: &mut (impl AsyncRead + Unpin), w: &mut (impl AsyncWrite + Unpin), mut bytes: u64) -> Result<()> {
@@ -39,7 +37,7 @@ fn check_extension(e: &str) -> Result<()> {
 }
 
 /// Agent side.
-pub async fn serve(home: &Home, s: &mut TlsStream<TcpStream>, job: Job) -> Result<()> {
+pub async fn serve(home: &Home, s: &mut Stream, job: Job) -> Result<()> {
     let config = home.config()?;
     let program = config.programs.get(&job.program).with_context(|| {
         format!("{0} is not allowed there; run `usync allow {0}` on {1}", job.program, config.name)

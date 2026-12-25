@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
 pub const MAX_FRAME: u32 = 64 * 1024;
@@ -55,6 +55,101 @@ pub enum OpenKind {
     Result { task: String },
     /// End a background task, or drop the result of a finished one.
     Cancel { task: String },
+    /// Stays open while both programs run. Both sides send [`Note`] frames.
+    Link,
+    /// Answers [`Note::Reverse`]. After `Ok` the roles swap: the server sends
+    /// the next `Open`.
+    Reverse { token: u64 },
+    /// Synchronize a shared folder, see the crate `usync-sync`.
+    Sync { folder: String },
+    /// New clipboard content. After `Ok` the client sends it.
+    Clip { kind: ClipKind, bytes: u64 },
+    /// Files for the inbox. After `Ok` the client sends for each a [`FileInfo`]
+    /// without hash, the content and the hash as a string. Then the server
+    /// answers `Ok`.
+    Files { name: String, count: u32, bytes: u64 },
+    /// Needs the same permission as running commands.
+    Power(Power),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Power {
+    Sleep,
+    Restart,
+    Shutdown,
+}
+
+/// Messages on the link between two running programs. The sender of a note
+/// expects no answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Note {
+    /// Sent every [`HEARTBEAT`], so it also shows that the other side lives.
+    Stats(Box<Stats>),
+    /// Please connect to me with `OpenKind::Reverse`. A PC whose firewall lets
+    /// nobody in can be reached this way.
+    Reverse { token: u64 },
+    /// Would you like to share this folder with me?
+    Offer(Offer),
+    /// Answer to an offer.
+    Answer { folder: String, accepted: bool },
+    /// This folder is no longer shared.
+    Gone { folder: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    pub name: String,
+    pub app_version: String,
+    pub system: SystemInfo,
+    /// Whether the other PC may run commands here.
+    pub commands: bool,
+    pub clipboard: bool,
+    pub receive: bool,
+    /// Addresses of the network cards, for waking this PC up.
+    pub macs: Vec<[u8; 6]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    /// 32 hex digits.
+    pub folder: String,
+    pub name: String,
+    /// From the point of view of the one who offers.
+    pub mode: Mode,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Which way changes in a shared folder go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Both,
+    /// Only from this PC to the other one.
+    Send,
+    /// Only from the other PC to this one.
+    Receive,
+}
+
+impl Mode {
+    /// The same folder seen from the other PC.
+    pub fn flip(self) -> Self {
+        match self {
+            Mode::Both => Mode::Both,
+            Mode::Send => Mode::Receive,
+            Mode::Receive => Mode::Send,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipKind {
+    /// UTF-8.
+    Text,
+    /// A device independent bitmap, compressed with LZ4.
+    Image,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

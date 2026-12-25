@@ -5,7 +5,6 @@ use anyhow::{ensure, Context, Result};
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
     sync::Mutex,
 };
 use usync_core::Home;
@@ -45,7 +44,7 @@ pub fn ensure(home: &Home) -> Result<PathBuf> {
     }
     fs::create_dir(&tmp)?;
     // The tar.exe in Windows also reads zip files.
-    let ok = Command::new(system32("tar.exe"))
+    let ok = usync_core::job::command(system32("tar.exe"))
         .arg("-xf")
         .arg(&zip)
         .arg("-C")

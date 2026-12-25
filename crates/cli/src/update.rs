@@ -1,7 +1,7 @@
 //! Replaces usync.exe by the newest release from GitHub.
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 use usync_ai::download::{get_text, verified};
 
 const REPO: &str = "Richie11747/ultrasync";
@@ -37,7 +37,7 @@ pub fn run() -> Result<()> {
     let exe = std::env::current_exe()?;
     let new = exe.with_file_name("usync.new.exe");
     verified(&format!("{base}/usync.exe"), &new, hash)?;
-    let out = Command::new(&new).arg("--version").output().context("the new version does not start")?;
+    let out = usync_core::job::command(&new).arg("--version").output().context("the new version does not start")?;
     ensure!(out.status.success(), "the new version does not start");
     swap(&exe, &new)?;
     println!("Updated to {tag}. Close all usync windows and open usync again. Update the other PC too.");
