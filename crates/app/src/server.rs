@@ -52,7 +52,6 @@ const AI: &str = "http://127.0.0.1:8080";
 #[derive(Clone, serde::Serialize)]
 struct Happened {
     time: u64,
-    kind: &'static str,
     title: String,
     counts: [u64; 3],
 }
@@ -86,9 +85,8 @@ impl App {
         let weak = Arc::downgrade(&me);
         me.hub.folders.on_report(Box::new(move |f, out| {
             if let Some(me) = weak.upgrade() {
-                let kind = if out.conflicts.is_empty() { "sync" } else { "conflict" };
                 let mut log = me.log.lock().unwrap();
-                log.push_front(Happened { time: clock::now_ms(), kind, title: f.name.clone(), counts: [out.pushed, out.pulled, out.deleted] });
+                log.push_front(Happened { time: clock::now_ms(), title: f.name.clone(), counts: [out.pushed, out.pulled, out.deleted] });
                 log.truncate(50);
             }
         }));
@@ -136,7 +134,6 @@ impl App {
     fn state(&self) -> Result<Value> {
         let hub = &self.hub;
         let c = hub.home.config()?;
-        let me = hub.home.identity()?.fingerprint();
         let peers: Vec<Value> = hub
             .home
             .peers()?
@@ -169,7 +166,7 @@ impl App {
             "lang": lang::t("en", "sk"),
             "now": clock::now_ms(),
             "me": {
-                "id": me, "name": c.name, "system": hub.links.system(), "firewall": self.firewall.load(Ordering::Relaxed),
+                "name": c.name, "system": hub.links.system(), "firewall": self.firewall.load(Ordering::Relaxed),
                 "port_error": *self.port_error.lock().unwrap(), "autostart": tools::starts_with_windows(),
                 "clipboard": c.clipboard, "receive": c.receive, "awake": c.awake, "commands": c.commands, "inbox": c.inbox()?,
                 "ffmpeg": c.programs.contains_key("ffmpeg"), "has_ffmpeg": program::find("ffmpeg").is_ok(),

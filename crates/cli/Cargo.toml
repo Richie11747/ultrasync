@@ -25,10 +25,5 @@ usync-planner.workspace = true
 usync-agent.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
 windows-sys.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

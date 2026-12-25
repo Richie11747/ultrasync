@@ -3207,9 +3207,6 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
- "serde",
- "serde_json",
- "tempfile",
  "tokio",
  "usync-agent",
  "usync-ai",
@@ -3248,7 +3245,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "usync-core",
  "usync-net",
 ]

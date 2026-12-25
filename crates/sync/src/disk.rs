@@ -1,6 +1,6 @@
 //! Changes in a shared folder. Nothing is ever overwritten or deleted: the old
 //! file moves to the versions, from where the user can take it back.
-use crate::index::{self, hash_file, mtime, Item, DIR, OWN};
+use crate::index::{self, hash_file, mtime, Item, OWN};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use std::{
@@ -269,10 +269,6 @@ pub fn clean(root: &Path) {
     }
 }
 
-pub fn dir_item(path: &str) -> Item {
-    Item { path: path.into(), size: 0, mtime: 0, hash: DIR.into() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +277,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         index::prepare(d.path()).unwrap();
         d
+    }
+
+    fn dir_item(path: &str) -> Item {
+        Item { path: path.into(), size: 0, mtime: 0, hash: index::DIR.into() }
     }
 
     fn item(root: &Path, p: &str) -> Item {
