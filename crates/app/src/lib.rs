@@ -205,10 +205,27 @@ fn start_again(home: &Home, silent: Option<bool>) -> Result<()> {
     Ok(())
 }
 
+/// Whether UltraSync already runs here, and then shows its window. An older one
+/// makes way for us: whoever opens a new version wants to have it.
+fn already_running(home: &Home) -> bool {
+    let state = || ask_running(home, &json!({ "do": "state" }), Duration::from_secs(5));
+    let Some(Ok(there)) = state() else { return false };
+    if there["version"].as_str().is_some_and(care::older) {
+        tell_running(home, &json!({ "do": "quit" }));
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(250));
+            if state().is_none() {
+                return false;
+            }
+        }
+    }
+    tell_running(home, &json!({ "do": "show" }))
+}
+
 /// Runs until the user quits. Must be called on the first thread, outside of
 /// any tokio runtime.
 pub fn run(home: Home, options: Options) -> Result<()> {
-    if tell_running(&home, &json!({ "do": "show" })) {
+    if already_running(&home) {
         println!("UltraSync is already running.");
         return Ok(());
     }
@@ -256,5 +273,47 @@ async fn watch(app: Arc<App>, ask: window::Ask) {
             ask.show();
         }
         before = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// Answers like a running UltraSync of some version, until it is asked to quit.
+    fn running(home: &Home, version: &'static str) -> std::thread::JoinHandle<Vec<String>> {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        write_json(&running_file(home), &Running { port: l.local_addr().unwrap().port(), key: "k".into() }).unwrap();
+        std::thread::spawn(move || {
+            let mut asked = vec![];
+            loop {
+                let mut s = l.accept().unwrap().0;
+                let mut buf = [0; 4096];
+                let mut all = String::new();
+                while !all.ends_with('}') {
+                    let n = s.read(&mut buf).unwrap();
+                    all += std::str::from_utf8(&buf[..n]).unwrap();
+                }
+                let request: Value = serde_json::from_str(all.split_once("\r\n\r\n").unwrap().1).unwrap();
+                asked.push(request["do"].as_str().unwrap().to_string());
+                write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", json!({ "version": version })).unwrap();
+                if ["quit", "show"].contains(&asked.last().unwrap().as_str()) {
+                    return asked;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn an_older_version_makes_way_and_others_only_show_their_window() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Home::open(Some(d.path().into())).unwrap();
+        assert!(!already_running(&home));
+        for (version, stays, last) in [("0.6.0", false, "quit"), (env!("CARGO_PKG_VERSION"), true, "show"), ("999.0.0", true, "show")] {
+            let there = running(&home, version);
+            assert_eq!(already_running(&home), stays, "{version}");
+            assert_eq!(there.join().unwrap(), ["state", last], "{version}");
+        }
     }
 }

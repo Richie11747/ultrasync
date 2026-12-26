@@ -55,7 +55,8 @@ fn number(version: &str) -> Option<[u32; 3]> {
     v.try_into().ok()
 }
 
-fn older(version: &str) -> bool {
+/// Whether this is a version from before ours.
+pub fn older(version: &str) -> bool {
     number(version).is_some_and(|v| Some(v) < number(env!("CARGO_PKG_VERSION")))
 }
 

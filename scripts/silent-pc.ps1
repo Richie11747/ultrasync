@@ -5,10 +5,11 @@
 #   power    when it sleeps, and with $Wake also what wakes it; the old values
 #            go to $Saved
 #   undo     everything as it was
+#   later    empty profiles of $Accounts that are in use go at the next start
 param(
-  [Parameter(Mandatory)][ValidateSet('network', 'power', 'undo')][string]$Do,
+  [Parameter(Mandatory)][ValidateSet('network', 'power', 'undo', 'later')][string]$Do,
   [Parameter(Mandatory)][string]$Group,
-  [string]$Program, [string]$Worker, [string]$WorkerName, [int[]]$Port, [string]$Saved, [string]$Wake
+  [string]$Program, [string]$Worker, [string]$WorkerName, [int[]]$Port, [string]$Saved, [string]$Wake, [string]$Accounts
 )
 # These cmdlets ignore $ErrorActionPreference of the caller, hence -ErrorAction below.
 $ErrorActionPreference = 'Stop'
@@ -52,6 +53,9 @@ switch ($Do) {
       foreach ($where in $near, 'LocalSubnet') {
         New-NetFirewallRule @out @who -DisplayName "$Group, commands stay out of the home network" -RemoteAddress $where | Out-Null
       }
+      foreach ($signal in 'ICMPv4', 'ICMPv6') {
+        New-NetFirewallRule @out @who -DisplayName "$Group, commands do not look for devices" -Protocol $signal | Out-Null
+      }
       # With it, one signal could reach every device at once. The web works without.
       New-NetFirewallRule @out @who -DisplayName "$Group, commands use no UDP" -Protocol UDP | Out-Null
     }
@@ -83,6 +87,21 @@ switch ($Do) {
         Restart-NetAdapter -Name $a.name -ErrorAction Stop
       } catch { Write-Host "$($a.name) cannot wake this PC: $_" }
     }
+  }
+  'later' {
+    # If the PC has become a silent one again in the meantime, they are needed.
+    $code = "if (-not (Get-Service '$Group' -ErrorAction SilentlyContinue)) {
+        foreach (`$a in '$Accounts'.Split(',')) { Get-CimInstance Win32_UserProfile -Filter ""SID = '`$a'"" | Remove-CimInstance }
+      }
+      Unregister-ScheduledTask -TaskName '$Group removal' -Confirm:`$false"
+    $run = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+    $task = @{
+      TaskName = "$Group removal"; User = 'SYSTEM'; RunLevel = 'Highest'; Force = $true; ErrorAction = 'Stop'
+      Action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument $run
+      Trigger = New-ScheduledTaskTrigger -AtStartup
+      Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    }
+    Register-ScheduledTask @task | Out-Null
   }
   'undo' {
     Remove-Rules

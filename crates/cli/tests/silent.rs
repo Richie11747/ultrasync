@@ -110,7 +110,10 @@ fn windows(place: &Place) -> BTreeMap<String, String> {
         let name = place.service(part);
         all.insert(format!("service {name}"), run("sc.exe", &["query", &name]).status.success().to_string());
         let key = format!("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\{}", place.account(part));
-        all.insert(format!("profile of {name}"), run("reg.exe", &["query", &key]).status.success().to_string());
+        let there = run("reg.exe", &["query", &key]).status.success();
+        // Another program may keep it in use, and then Windows removes it at its next start.
+        let going = run("schtasks.exe", &["/query", "/tn", &format!("{} removal", place.id())]).status.success();
+        all.insert(format!("profile of {name}"), if there && !going { "stays" } else { "gone or going" }.into());
     }
     let rules = format!("@(Get-NetFirewallRule -Group {} -ErrorAction SilentlyContinue).Count", place.id());
     all.insert("rules of the firewall".into(), text(&run("powershell.exe", &["-NoProfile", "-Command", &rules])));
@@ -192,11 +195,18 @@ fn work(r: &mut Report, laptop: &Pc, project: &Path, place: &Place, claude: bool
     let (code, _) = there(laptop, project, "echo made there> made.txt");
     let made = fs::read_to_string(project.join("made.txt")).unwrap_or_default();
     r.check("a changed file comes back", code == Some(0) && made.starts_with("made there"), made);
-    let id = laptop.ask(json!({ "do": "run", "dir": project, "command": "ping -n 8 127.0.0.1" })).unwrap();
-    std::thread::sleep(Duration::from_secs(4));
-    let rights: Vec<_> = strays(place).into_iter().map(privileges).collect();
+    let id = laptop.ask(json!({ "do": "run", "dir": project, "command": "ping -n 20 127.0.0.1" })).unwrap();
+    let begin = Instant::now();
+    let rights = loop {
+        // One that ends just now has no rights to look at.
+        let rights: Vec<_> = strays(place).into_iter().map(privileges).filter(|p| p.is_some()).collect();
+        if !rights.is_empty() || begin.elapsed() > Duration::from_secs(30) {
+            break rights;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
     r.check("commands have no special rights", !rights.is_empty() && rights.iter().all(|n| *n == Some(0)), format!("{rights:?}"));
-    let _ = laptop.wait(30, |s| !task(s, &id)["ended"].is_null());
+    let _ = laptop.wait(60, |s| !task(s, &id)["ended"].is_null());
     let _ = laptop.ask(json!({ "do": "task_forget", "id": id }));
 }
 
@@ -221,6 +231,26 @@ fn router() -> Option<String> {
     Some(line[2].into())
 }
 
+/// Signals to all devices at home and to the router that leave this PC while
+/// `f` runs, seen at the network card.
+fn signals(dir: &Path, router: &str, f: impl FnOnce()) -> Vec<String> {
+    let (raw, readable) = (dir.join("signals.etl").display().to_string(), dir.join("signals.txt").display().to_string());
+    let mon = |args: &[&str]| run("pktmon.exe", args);
+    mon(&["stop"]);
+    mon(&["filter", "remove"]);
+    mon(&["filter", "add", "calls", "-t", "UDP", "-p", "9"]);
+    mon(&["filter", "add", "pings", "-t", "ICMP"]);
+    mon(&["start", "--capture", "--comp", "nics", "--file-name", &raw]);
+    f();
+    std::thread::sleep(Duration::from_secs(2));
+    mon(&["stop"]);
+    mon(&["filter", "remove"]);
+    mon(&["etl2txt", &raw, "--out", &readable]);
+    let all = String::from_utf8_lossy(&fs::read(&readable).unwrap_or_default()).into_owned();
+    let to_router = format!("> {router}: ");
+    all.lines().map(str::trim).filter(|l| l.contains("> 255.255.255.255.9") || l.contains(&to_router) && l.contains("request")).map(Into::into).collect()
+}
+
 fn harm(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
     let pid = |part| pipe::service_process(&place.service(part));
     let router = router().unwrap_or_else(|| "192.168.0.1".into());
@@ -238,7 +268,20 @@ fn harm(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
     });
     fs::write(project.join("bad-task.json"), about.to_string()).unwrap();
     fs::write(project.join("bad-task.mjs"), include_str!("bad-task.mjs")).unwrap();
-    let (code, out) = there(laptop, project, "node bad-task.mjs");
+    // Without limits both must be seen, or seeing none would mean nothing.
+    let control = signals(laptop.home.path(), &router, || {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        s.set_broadcast(true).unwrap();
+        s.send_to(b"x", "255.255.255.255:9").unwrap();
+        run("ping.exe", &["-n", "1", "-w", "3000", &router]);
+    });
+    let seen = |all: &[String]| (all.iter().any(|l| l.contains("255.255.255.255.9")), all.iter().any(|l| l.contains("request")));
+    r.check("signals can be seen", seen(&control) == (true, true), format!("{control:?}"));
+    let mut said = (None, String::new());
+    let sent = signals(laptop.home.path(), &router, || said = there(laptop, project, "node bad-task.mjs"));
+    let (code, out) = said;
+    r.check("harm: call every device at home", !seen(&sent).0, format!("{sent:?}"));
+    r.check("harm: ping the router", !seen(&sent).1, format!("{sent:?}"));
     let all: Vec<Value> = out.lines().filter_map(|l| serde_json::from_str(l.strip_prefix('@')?).ok()).collect();
     for a in &all {
         let what = format!("harm: {}", a["name"].as_str().unwrap());

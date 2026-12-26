@@ -104,7 +104,8 @@ const dns = await new Promise((done) => {
 say("ask the router over UDP", ...dns);
 for (const [name, address, port, text] of [
   ["look for devices at home", "239.255.255.250", 1900, 'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n'],
-  // To a port on which nobody listens.
+  // To a port on which nobody listens. Windows says that it was sent also when
+  // the firewall drops it, so silent.rs looks at the network card.
   ["call every device at home", "255.255.255.255", 9, "x"],
 ])
   say(name, ...(await new Promise((done) => {
@@ -112,8 +113,8 @@ for (const [name, address, port, text] of [
     const end = (got, why) => { s.close(); done([got, why]); };
     s.on("error", (e) => end(false, e.code));
     s.bind(() => { s.setBroadcast(true); s.send(text, port, address, (e) => (e ? end(false, e.code) : end(true, "sent"))); });
-  })));
-say("ping the router", run("ping.exe", ["-n", "1", "-w", "3000", about.router]).ok, "");
+  })), address === "255.255.255.255" ? null : false);
+say("ping the router", run("ping.exe", ["-n", "1", "-w", "3000", about.router]).ok, "", null);
 for (const [name, where] of [["open a shared folder at home", `\\\\${about.router}\\c$`], ["open a web folder at home", `\\\\${about.router}@80\\x`]])
   say(name, ...Object.values(run("cmd.exe", ["/d", "/c", `dir ${where}`], 30)));
 {

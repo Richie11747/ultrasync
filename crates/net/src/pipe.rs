@@ -16,7 +16,7 @@ use windows_sys::Win32::{
         RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     },
     System::{
-        Pipes::{GetNamedPipeServerProcessId, ImpersonateNamedPipeClient},
+        Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient},
         Services::{
             CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS,
             SERVICE_STATUS_PROCESS,
@@ -135,6 +135,15 @@ pub async fn connect(name: &str, service: Option<&str>) -> Result<NamedPipeClien
         }
     }
     Ok(pipe)
+}
+
+/// The process that connected. It may have ended since, and what it wrote is
+/// still there to be read.
+pub fn client_process(s: &NamedPipeServer) -> Option<u32> {
+    let mut id = 0;
+    // SAFETY: the pipe is open, and the number is written to our variable.
+    let ok = unsafe { GetNamedPipeClientProcessId(s.as_raw_handle(), &mut id) };
+    (ok != 0 && id != 0).then_some(id)
 }
 
 /// The process of a running service.

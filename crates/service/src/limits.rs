@@ -177,30 +177,82 @@ fn profile(account: &str) -> Option<PathBuf> {
     machine_text(&key, "ProfileImagePath").map(PathBuf::from)
 }
 
+/// Who still has something open in the part of the registry of this account:
+/// numbers of processes and what they have open. Empty if Windows does not say.
+pub fn holders(account: &str) -> Vec<(u32, String)> {
+    #[repr(C)]
+    struct Text {
+        bytes: u16,
+        room: u16,
+        text: *const u16,
+    }
+    #[repr(C)]
+    struct Object {
+        size: u32,
+        root: HANDLE,
+        name: *const Text,
+        attributes: u32,
+        security: *const u8,
+        quality: *const u8,
+    }
+    #[repr(C)]
+    struct Open {
+        process: usize,
+        name: Text,
+    }
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    extern "system" {
+        fn NtQueryOpenSubKeysEx(key: *const Object, size: u32, buffer: *mut u64, needed: *mut u32) -> i32;
+    }
+    if use_privileges(&[SE_RESTORE_NAME]).is_err() {
+        return vec![];
+    }
+    let path: Vec<u16> = format!("\\REGISTRY\\USER\\{account}").encode_utf16().collect();
+    let name = Text { bytes: (path.len() * 2) as u16, room: (path.len() * 2) as u16, text: path.as_ptr() };
+    let key = Object { size: size_of::<Object>() as u32, root: null_mut(), name: &name, attributes: 0x40, security: null(), quality: null() };
+    let mut buf = vec![0u64; 32 * 1024];
+    let mut needed = 0;
+    // SAFETY: the structures are complete and the size is that of the buffer,
+    // which is aligned for the entries. Windows writes a count, then as many
+    // entries, and their texts into the same buffer.
+    unsafe {
+        if NtQueryOpenSubKeysEx(&key, (buf.len() * 8) as u32, buf.as_mut_ptr(), &mut needed) < 0 {
+            return vec![];
+        }
+        let all = std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<Open>(), *buf.as_ptr().cast::<u32>() as usize);
+        let text = |t: &Text| if t.text.is_null() { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(t.text, t.bytes as usize / 2)) };
+        all.iter().map(|o| (o.process as u32, text(&o.name))).collect()
+    }
+}
+
 /// Removes it. Windows lets go of it only some time after the service has ended.
-pub fn remove_profile(account: &str) -> Result<()> {
+/// False if some other program does not let go of it at all.
+pub fn remove_profile(account: &str) -> Result<bool> {
     let sid = wide(account);
     let mut error = None;
-    for i in 0..40 {
-        let Some(folder) = profile(account) else { return Ok(()) };
+    for i in 0..20 {
+        let Some(folder) = profile(account) else { return Ok(true) };
         // SAFETY: the texts end with a zero, the others may be missing.
         let gone = unsafe { DeleteProfileW(sid.as_ptr(), null(), null()) } != 0;
         if !gone {
             error = Some((Error::last_os_error(), folder));
             // Someone still has its part of the registry open.
-            if i == 20 {
+            if i == 10 {
                 use_privileges(&[SE_RESTORE_NAME, SE_BACKUP_NAME])?;
                 for part in [format!("{account}_Classes"), account.into()] {
                     // SAFETY: the text ends with a zero.
-                    let code = unsafe { RegUnLoadKeyW(HKEY_USERS, wide(part).as_ptr()) };
-                    eprintln!("letting go of the profile: {}", Error::from_raw_os_error(code as i32));
+                    unsafe { RegUnLoadKeyW(HKEY_USERS, wide(part).as_ptr()) };
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
     let (e, folder) = error.context("the profile comes back again and again")?;
-    Err(e).with_context(|| format!("the profile {} stays", folder.display()))
+    println!("the profile {} is in use: {e}", folder.display());
+    for (id, key) in holders(account) {
+        println!("  by the process {id}: {key}");
+    }
+    Ok(false)
 }
 
 /// Creates a folder that is closed from its first moment.
@@ -502,7 +554,8 @@ mod tests {
 
     #[test]
     fn a_service_without_a_profile_has_nothing_to_remove() {
-        remove_profile("S-1-5-80-1-2-3-4-5").unwrap();
+        assert!(remove_profile("S-1-5-80-1-2-3-4-5").unwrap());
+        assert!(holders("S-1-5-80-1-2-3-4-5").is_empty());
     }
 
     #[test]

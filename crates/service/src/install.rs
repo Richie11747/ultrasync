@@ -377,8 +377,17 @@ pub fn remove(place: &Place) -> Result<()> {
     } else {
         let _ = fs::remove_dir(place.root()?);
     }
-    for part in [Part::Receiver, Part::Worker] {
-        keep(limits::remove_profile(&place.account(part)));
+    let mut stay = vec![];
+    for account in [Part::Receiver, Part::Worker].map(|p| place.account(p)) {
+        match limits::remove_profile(&account) {
+            Ok(true) => {}
+            Ok(false) => stay.push(account),
+            Err(e) => keep(Err(e)),
+        }
+    }
+    if !stay.is_empty() {
+        println!("Windows removes them when it starts the next time");
+        keep(script(&[("Do", "later".as_ref()), ("Group", place.id().as_ref()), ("Accounts", stay.join(",").as_ref())]));
     }
     if remove_folder(&programs).is_err() {
         // This very program may run from there.

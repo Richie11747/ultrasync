@@ -223,7 +223,8 @@ async fn manager_part(place: &Place) -> Result<()> {
                 continue;
             }
         };
-        let then = match act(&versions, &mut s, &from).await {
+        let receiver = || pipe::service_process(&place.service(Part::Receiver));
+        let then = match act(&versions, &mut s, &from, receiver).await {
             Ok(then) => {
                 let _ = frame::write(&mut s, &Reply::Ok).await;
                 then
@@ -253,10 +254,15 @@ async fn manager_part(place: &Place) -> Result<()> {
     }
 }
 
-async fn act(versions: &Versions, s: &mut NamedPipeServer, from: &str) -> Result<Then> {
+/// `receiver` tells which process is the receiver now.
+async fn act(versions: &Versions, s: &mut NamedPipeServer, from: &str, receiver: impl Fn() -> Option<u32>) -> Result<Then> {
     match pipe::first(s, Some(from)).await? {
         Act::Power(p) => power::act(p)?,
         Act::Healthy if versions.on_trial() => {
+            // The old version may have said this about itself just before it was
+            // stopped, and its message has waited until now.
+            let who = pipe::client_process(s);
+            anyhow::ensure!(who.is_some() && who == receiver(), "the old version said that it works, not the new one");
             println!("the new version works");
             versions.keep()?;
             return Ok(Then::End);
@@ -297,3 +303,32 @@ async fn restart(place: &Place, change: impl FnOnce() -> Result<()>) -> Result<(
     tokio::task::spawn_blocking(move || services.iter().try_for_each(|s| crate::install::start(s))).await?
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use usync_core::account;
+
+    /// Someone says that the version works and is gone before anyone listens.
+    #[tokio::test]
+    async fn only_the_new_version_may_say_that_it_works() {
+        let d = tempfile::tempdir().unwrap();
+        let versions = Versions::new(d.path().into());
+        for file in [versions.program(), versions.manager()] {
+            fs::write(file, "1").unwrap();
+        }
+        fs::write(versions.new_program(), "2").unwrap();
+        versions.swap().unwrap();
+        let us = account::own().unwrap();
+        let name = format!("UltraSync.test.{}.healthy", std::process::id());
+        let mut l = Listener::new(&name, None).unwrap();
+        for (receiver, kept) in [(None, false), (Some(4), false), (Some(std::process::id()), true)] {
+            let mut client = pipe::connect(&name, None).await.unwrap();
+            frame::write(&mut client, &Act::Healthy).await.unwrap();
+            drop(client);
+            let mut s = l.accept().await.unwrap();
+            let r = act(&versions, &mut s, &us, || receiver).await.map(drop).map_err(|e| format!("{e:#}"));
+            assert_eq!((r.is_ok(), versions.on_trial()), (kept, !kept), "{receiver:?}: {r:?}");
+        }
+    }
+}
