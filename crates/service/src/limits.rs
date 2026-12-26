@@ -83,7 +83,7 @@ pub fn privileges() -> Result<u32> {
 ///
 /// # Safety
 /// The handle must be valid.
-pub unsafe fn privileges_of(process: HANDLE) -> Result<u32> {
+unsafe fn privileges_of(process: HANDLE) -> Result<u32> {
     // SAFETY: as above, and only the number at the start is read.
     unsafe {
         let mut token = null_mut();

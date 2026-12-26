@@ -340,7 +340,9 @@ mod tests {
         let mut out = Text(vec![]);
         let sent = usync_jobs::run::prepare(&project, "where node", &[], false).await.unwrap();
         usync_jobs::run::remote(Way::Links(&a.links), &pb, &sent, &mut out).await.unwrap();
-        assert!(String::from_utf8_lossy(&out.0).lines().next().unwrap().starts_with(&*all.join(&node[0]).to_string_lossy()));
+        // Windows may write a folder in a short way, like `RUNNER~1`.
+        let first = fs::canonicalize(String::from_utf8_lossy(&out.0).lines().next().unwrap()).unwrap();
+        assert!(first.starts_with(fs::canonicalize(all.join(&node[0])).unwrap()), "{first:?}");
 
         // The login is kept there encrypted, and the other PC knows only that it is there.
         let token = format!("sk-ant-oat01-{}", "x".repeat(60));

@@ -53,11 +53,15 @@ switch ($Do) {
       foreach ($where in $near, 'LocalSubnet') {
         New-NetFirewallRule @out @who -DisplayName "$Group, commands stay out of the home network" -RemoteAddress $where | Out-Null
       }
-      foreach ($signal in 'ICMPv4', 'ICMPv6') {
-        New-NetFirewallRule @out @who -DisplayName "$Group, commands do not look for devices" -Protocol $signal | Out-Null
-      }
       # With it, one signal could reach every device at once. The web works without.
       New-NetFirewallRule @out @who -DisplayName "$Group, commands use no UDP" -Protocol UDP | Out-Null
+    }
+    # A ping is sent by Windows itself too, so the rule cannot tell who wants it.
+    $near4, $near6 = @($near -notlike '*::*'), @($near -like '*::*')
+    foreach ($ping in @{ Protocol = 'ICMPv4'; IcmpType = 8; to = $near4 }, @{ Protocol = 'ICMPv6'; IcmpType = 128; to = $near6 }) {
+      foreach ($where in $ping.to, 'LocalSubnet') {
+        New-NetFirewallRule @out -DisplayName "$Group, no pings at home" -Protocol $ping.Protocol -IcmpType $ping.IcmpType -RemoteAddress $where | Out-Null
+      }
     }
     foreach ($where in $near, 'LocalSubnet') {
       # Shared folders are opened by Windows itself, whoever asks for them.

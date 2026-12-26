@@ -11,6 +11,9 @@ Joins two Windows PCs, also an older one, directly and without a cloud.
 - **The other PC works for you.** Builds, tests and other commands run there. You
   can turn this PC off meanwhile, and the changed files come back by themselves.
 
+- **A silent PC and night shifts (new, being tested).** A PC that nobody uses works
+  without anyone logged in, and Claude Code goes on there while yours is closed.
+
 When the other PC is off, files and commands wait and go as soon as it is on.
 
 **Status: early development.** Tested so far only with two copies on a single PC,

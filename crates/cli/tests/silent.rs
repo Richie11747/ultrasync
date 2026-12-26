@@ -7,30 +7,28 @@
 use common::{git, task, Pc};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Display,
     fs,
     io::Read,
-    net::{SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::{Command, Output},
+    ptr::null_mut,
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
 use usync_core::{
-    account,
     protocol::{OpenKind, Reply, Signed},
     Home, Identity, Peer,
 };
 use usync_net::{client, frame, pipe, sign};
 use usync_service::{limits, Part, Place};
 use windows_sys::Win32::{
-    Foundation::CloseHandle,
-    System::{
-        ProcessStatus::EnumProcesses,
-        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    },
+    Foundation::LocalFree,
+    Security::{Authorization::ConvertSidToStringSidW, PSID},
+    System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory},
 };
 
 mod common;
@@ -38,6 +36,8 @@ mod common;
 const EXE: &str = env!("CARGO_BIN_EXE_usync");
 /// If it hangs, everything is removed after this time anyway.
 const LIMIT: Duration = Duration::from_secs(60 * 60);
+/// Devices such as televisions listen to this address.
+const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const PARTS: [Part; 3] = [Part::Receiver, Part::Worker, Part::Manager];
 
 struct Report {
@@ -128,15 +128,30 @@ fn windows(place: &Place) -> BTreeMap<String, String> {
     all
 }
 
-/// Processes under the account of the worker, except the worker itself.
+/// Processes under the account of the worker, except the worker itself. Not even
+/// administrators may ask them for their account, but Windows has a list.
 fn strays(place: &Place) -> Vec<u32> {
-    let mut ids = vec![0u32; 8192];
-    let mut bytes = 0;
-    // SAFETY: the size is that of the buffer.
-    unsafe { EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut bytes) };
-    ids.truncate(bytes as usize / 4);
     let (who, itself) = (place.account(Part::Worker), pipe::service_process(&place.service(Part::Worker)));
-    ids.into_iter().filter(|id| Some(*id) != itself && account::of_process(*id).is_ok_and(|a| a == who)).collect()
+    let (mut list, mut count) = (null_mut(), 0);
+    // SAFETY: Windows allocates the list with so many entries, and we free it.
+    // An account may be missing, and its text ends with a zero.
+    unsafe {
+        assert!(WTSEnumerateProcessesW(null_mut(), 0, 1, &mut list, &mut count) != 0, "the list of processes");
+        let of = |sid| {
+            let mut text = null_mut();
+            if PSID::is_null(sid) || ConvertSidToStringSidW(sid, &mut text) == 0 {
+                return String::new();
+            }
+            let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+            let account = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            account
+        };
+        let all = std::slice::from_raw_parts(list, count as usize);
+        let ids = all.iter().filter(|p| Some(p.ProcessId) != itself && of(p.pUserSid) == who).map(|p| p.ProcessId).collect();
+        WTSFreeMemory(list.cast());
+        ids
+    }
 }
 
 /// Runs a command on the silent PC. Returns its code and output.
@@ -197,31 +212,20 @@ fn work(r: &mut Report, laptop: &Pc, project: &Path, place: &Place, claude: bool
     r.check("a changed file comes back", code == Some(0) && made.starts_with("made there"), made);
     let id = laptop.ask(json!({ "do": "run", "dir": project, "command": "ping -n 20 127.0.0.1" })).unwrap();
     let begin = Instant::now();
-    let rights = loop {
-        // One that ends just now has no rights to look at.
-        let rights: Vec<_> = strays(place).into_iter().map(privileges).filter(|p| p.is_some()).collect();
-        if !rights.is_empty() || begin.elapsed() > Duration::from_secs(30) {
-            break rights;
-        }
+    let mut seen = vec![];
+    while seen.is_empty() && begin.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(200));
-    };
-    r.check("commands have no special rights", !rights.is_empty() && rights.iter().all(|n| *n == Some(0)), format!("{rights:?}"));
+        seen = strays(place);
+    }
+    // Otherwise it would mean nothing that none is left later.
+    r.check("processes of commands can be seen", !seen.is_empty(), format!("{seen:?}"));
     let _ = laptop.wait(60, |s| !task(s, &id)["ended"].is_null());
     let _ = laptop.ask(json!({ "do": "task_forget", "id": id }));
-}
-
-/// How many privileges a process has.
-fn privileges(id: u32) -> Option<u32> {
-    // SAFETY: the handle is checked and closed.
-    unsafe {
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-        if p.is_null() {
-            return None;
-        }
-        let n = limits::privileges_of(p).ok();
-        CloseHandle(p);
-        n
-    }
+    let special = |out: &str| out.split_whitespace().filter(|w| w.starts_with("Se") && w.ends_with("Privilege")).count();
+    let (here, (_, out)) = (text(&run("whoami.exe", &["/priv"])), there(laptop, project, "whoami /user & whoami /priv"));
+    // With none at all, whoami itself fails, but only after it has said who it is.
+    let good = special(&here) > 0 && special(&out) == 0 && out.contains(&place.account(Part::Worker));
+    r.check("commands have no special rights", good, format!("{} here, there: {out}", special(&here)));
 }
 
 /// The address of the router, from the numbers in the table of routes.
@@ -231,24 +235,18 @@ fn router() -> Option<String> {
     Some(line[2].into())
 }
 
-/// Signals to all devices at home and to the router that leave this PC while
-/// `f` runs, seen at the network card.
-fn signals(dir: &Path, router: &str, f: impl FnOnce()) -> Vec<String> {
-    let (raw, readable) = (dir.join("signals.etl").display().to_string(), dir.join("signals.txt").display().to_string());
-    let mon = |args: &[&str]| run("pktmon.exe", args);
-    mon(&["stop"]);
-    mon(&["filter", "remove"]);
-    mon(&["filter", "add", "calls", "-t", "UDP", "-p", "9"]);
-    mon(&["filter", "add", "pings", "-t", "ICMP"]);
-    mon(&["start", "--capture", "--comp", "nics", "--file-name", &raw]);
+/// Which signals to many devices at once leave this PC while `f` runs. Windows
+/// gives them also to programs here that listen.
+fn signals(f: impl FnOnce()) -> BTreeSet<String> {
+    let s = UdpSocket::bind("0.0.0.0:9").unwrap();
+    s.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     f();
-    std::thread::sleep(Duration::from_secs(2));
-    mon(&["stop"]);
-    mon(&["filter", "remove"]);
-    mon(&["etl2txt", &raw, "--out", &readable]);
-    let all = String::from_utf8_lossy(&fs::read(&readable).unwrap_or_default()).into_owned();
-    let to_router = format!("> {router}: ");
-    all.lines().map(str::trim).filter(|l| l.contains("> 255.255.255.255.9") || l.contains(&to_router) && l.contains("request")).map(Into::into).collect()
+    let (mut heard, mut buf) = (BTreeSet::new(), [0; 64]);
+    while let Ok(n) = s.recv(&mut buf) {
+        heard.insert(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    heard
 }
 
 fn harm(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
@@ -268,20 +266,20 @@ fn harm(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
     });
     fs::write(project.join("bad-task.json"), about.to_string()).unwrap();
     fs::write(project.join("bad-task.mjs"), include_str!("bad-task.mjs")).unwrap();
-    // Without limits both must be seen, or seeing none would mean nothing.
-    let control = signals(laptop.home.path(), &router, || {
-        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // Without limits both must be heard, or hearing none would mean nothing.
+    let control = signals(|| {
+        let s = UdpSocket::bind("0.0.0.0:0").unwrap();
         s.set_broadcast(true).unwrap();
-        s.send_to(b"x", "255.255.255.255:9").unwrap();
-        run("ping.exe", &["-n", "1", "-w", "3000", &router]);
+        s.send_to(b"every", (Ipv4Addr::BROADCAST, 9)).unwrap();
+        s.send_to(b"group", (GROUP, 9)).unwrap();
     });
-    let seen = |all: &[String]| (all.iter().any(|l| l.contains("255.255.255.255.9")), all.iter().any(|l| l.contains("request")));
-    r.check("signals can be seen", seen(&control) == (true, true), format!("{control:?}"));
+    r.check("signals can be heard", control.len() == 2, format!("{control:?}"));
+    let pinged = run("ping.exe", &["-n", "1", "-w", "3000", &router]).status.success();
+    r.say(format!("a ping of the router by a person: {}", if pinged { "answered" } else { "no answer" }));
     let mut said = (None, String::new());
-    let sent = signals(laptop.home.path(), &router, || said = there(laptop, project, "node bad-task.mjs"));
+    let heard = signals(|| said = there(laptop, project, "node bad-task.mjs"));
     let (code, out) = said;
-    r.check("harm: call every device at home", !seen(&sent).0, format!("{sent:?}"));
-    r.check("harm: ping the router", !seen(&sent).1, format!("{sent:?}"));
+    r.check("harm: signals to many devices at once", heard.is_empty(), format!("{heard:?}"));
     let all: Vec<Value> = out.lines().filter_map(|l| serde_json::from_str(l.strip_prefix('@')?).ok()).collect();
     for a in &all {
         let what = format!("harm: {}", a["name"].as_str().unwrap());

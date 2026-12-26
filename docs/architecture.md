@@ -10,6 +10,7 @@ for a terminal. There is no master: whoever starts a task coordinates it.
 | `sync` | shared folders |
 | `jobs` | runs commands in a copied project |
 | `agent` | serves the paired PC; clipboard, received files, pairing, power |
+| `service` | the three Windows services of a silent PC |
 | `app` | window, icon next to the clock, local page, tasks |
 | `cli` | commands, both programs |
 
@@ -51,6 +52,34 @@ for a terminal. There is no master: whoever starts a task coordinates it.
   completely, which matters on an old PC.
 - **No TLS session resumption.** It would skip the certificate check and let an
   unpaired PC back in.
+
+## A silent PC
+
+A PC that nobody uses can work only for its owner. Nobody logs in there, so three
+Windows services do the work, each under an account of its own:
+
+| Service | May | May not |
+|---|---|---|
+| receiver | use the network, keep the keys, the queue and received files | see files of people, run commands |
+| worker | run commands and Claude Code in a copy of a project | see files of people, the keys or the home network |
+| manager | sleep, restart, install a signed version | use the network, take a command or a path |
+
+- **Windows holds the limits**, not a filter of commands: accounts of services, a
+  write-restricted token without privileges, permissions of folders, rules of the
+  firewall and job objects.
+- **The three talk through named pipes.** Each side checks the account or the process
+  on the other end.
+- **The owner brings everything**: Node, Git and Claude Code from its own disk, and new
+  versions of UltraSync signed with the key from pairing. A new version has two minutes
+  to reach the owner, or the old one comes back.
+- **It sleeps when nobody needs it.** An open connection or running work keeps it awake.
+
+## A night shift
+
+A session of Claude Code is one file, so it can go on elsewhere. The project travels as
+a git bundle made with a temporary index, which changes nothing in the project. The
+result comes back as a bundle too and becomes a new branch `usync/...`. The original
+session stays as it was, because the other PC works on a fork of it.
 
 ## Not built yet
 

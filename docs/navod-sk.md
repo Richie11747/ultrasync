@@ -61,6 +61,41 @@ jednom a vložíš na druhom.
 **Napájanie.** Druhý PC sa dá uspať, reštartovať, vypnúť a zobudiť. Na zobudenie
 musí mať v BIOS-e zapnuté *Wake on LAN* a byť pripojený káblom.
 
+## Tichý pomocník
+
+Ak pri druhom PC už nikto nesedí, môže pracovať iba pre tvoj hlavný: bez klávesnice,
+bez monitora a bez prihlasovania. Táto časť je nová, na začiatku si nechaj dôležité
+súbory zálohované aj inde.
+
+1. Najprv oba PC spoj a over, že sa vidia.
+2. Na druhom PC otvor **Nastavenia** → **Urobiť z tohto PC tichého pomocníka** a
+   potvrď **Áno**. Musí byť pripojený káblom.
+3. Ďalej ho už ovládaš iba z hlavného PC. Node, Git, Claude Code aj nové verzie
+   UltraSyncu si vezme odtiaľ sám.
+
+Zobudí sa spolu s hlavným PC a po 10 minútach bez práce zaspí. Ak sa nezobudí, zapni
+v jeho BIOS-e *Wake on LAN*. Príkazy na ňom nevidia súbory ľudí ani domácu sieť, iba
+kópiu projektu a internet. Prijaté súbory sú v `C:\ProgramData\UltraSync\files`.
+
+Späť na bežný PC: otvor na ňom UltraSync → **Urobiť z neho bežný PC**. Prijaté súbory
+ostanú.
+
+## Nočná zmena
+
+Claude Code môže na druhom PC pokračovať v tvojej práci, aj keď hlavný PC zavrieš.
+Projekt musí byť v gite.
+
+1. Iba raz: na hlavnom PC spusti `claude setup-token` a čo vypíše, vlož v UltraSyncu
+   do **Nastavenia** → **Claude na …**.
+2. Klikni na **Odovzdať prácu**, vyber rozrobenú reláciu alebo napíš novú úlohu.
+3. Počkaj, kým sa ukáže **Laptop môžeš zavrieť**.
+4. Ráno si pozri výsledok: **Ukázať zmeny**, **Prevziať** alebo **Pokračovať s
+   Claudom**. Zmeny sú v novej git vetve, tvoje súbory sa neprepíšu.
+
+Claude tam pracuje sám a čo by si musel schváliť, to sa zamietne. Čerpá z tvojho
+bežného limitu. Súbory, ktoré vyzerajú ako heslá (`.env`), sa neposielajú, kým to pre
+projekt nepovolíš.
+
 ## Claude Code
 
 Stiahni do `C:\usync` aj `usync.exe` a do súboru `CLAUDE.md` v projekte pridaj:
@@ -77,6 +112,7 @@ Druhý PC sa použije, len keď je tento vyťažený.
 | Problém | Riešenie |
 |---|---|
 | PC sa nenájdu | Na oboch klikni na **Povoliť**. Potom skús zadať adresu ručne. |
+| Dvojklik ukáže starú verziu | Stará ešte beží. Pri hodinách klikni pravým na jej ikonu → **Ukončiť** a otvor novú. Od verzie 0.8 sa to stane samo. |
 | Druhý PC je vypnutý, hoci beží | Musí na ňom bežať UltraSync a PC nesmie spať. |
 | Rôzne verzie | Na oboch: **Nastavenia** → **Hľadať aktualizáciu** → **Reštartovať UltraSync**. |
 | Pomalé spojenie | **Nastavenia** → **Skontrolovať**. Pri 100 Mbit/s vymeň kábel alebo port. |
