@@ -46,8 +46,10 @@ and 10 MB with the window closed.
 ## The silent PC, version 0.8
 
 `node experiments/silent.mjs` sets the three services up on this PC, uses them, tries
-to do harm and removes everything. On 2026-12-26 all checks passed. Until then it had
-found these mistakes, which are fixed:
+to do harm and removes everything. On 2026-12-26 the last full run passed 120 checks and
+failed 2, both mistakes of the trial itself. After their repair only the parts with work
+and harm ran again, and all 106 checks passed. It has found these mistakes, which are
+fixed:
 
 - A bad new version could stay, because the old one had just said that all is well.
 - Commands could ping devices at home.

@@ -21,6 +21,18 @@ Without this permission a paired PC can still:
   read each new text or picture that you copy. Entries that password managers mark
   as private are left out; a password copied from elsewhere is not recognized.
 
+A **silent PC** works for its owner without anyone logged in. Commands run there under
+an account of their own and can use the internet, but not files of people, the keys of
+UltraSync, or other devices at home. Limits that you should know:
+
+- A project that you send there, and everything its commands can read in it, can reach
+  the internet.
+- Windows sends pings and opens shared folders itself, so a rule cannot tell who asks.
+  While a PC is silent, **nobody** on it can ping devices at home or open their shared
+  folders.
+- The limits hold as long as Windows and its firewall do. They were tried on one PC so
+  far, see [measurements](docs/measurements.md).
+
 What protects you from everyone else:
 
 - All traffic uses TLS 1.3. Each side accepts only the exact certificate pinned
