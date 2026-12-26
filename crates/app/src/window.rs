@@ -29,7 +29,8 @@ use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 pub enum Message {
     Show,
     Quit,
-    Restart,
+    /// Perhaps in order to turn this PC into a silent one, or back.
+    Restart(Option<bool>),
 }
 
 /// Requests from the server to the window.
@@ -75,8 +76,8 @@ impl Ask {
         self.tell(Message::Quit);
     }
 
-    pub fn restart(&self) {
-        self.tell(Message::Restart);
+    pub fn restart(&self, silent: Option<bool>) {
+        self.tell(Message::Restart(silent));
     }
 
     /// Files dropped on the window, with a number that grows each time.
@@ -203,12 +204,12 @@ pub fn run(events: EventLoop<Message>, app: Arc<App>, ask: Ask, url: String, hid
                     }
                 },
             },
-            Event::UserEvent(m @ (Message::Quit | Message::Restart)) => {
+            Event::UserEvent(m @ (Message::Quit | Message::Restart(_))) => {
                 shown = None;
                 drop(icon.take());
                 app.closing();
-                if let Message::Restart = m {
-                    if let Err(e) = crate::start_again() {
+                if let Message::Restart(silent) = m {
+                    if let Err(e) = crate::start_again(&app.hub.home, silent) {
                         eprintln!("{e:#}");
                     }
                 }

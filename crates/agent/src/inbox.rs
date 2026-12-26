@@ -144,6 +144,17 @@ fn free_name(dir: &Path, name: &str) -> String {
         .expect("endless")
 }
 
+/// `name`, or `name (2)` if there is already something in it.
+pub fn free_folder(base: &Path, name: &str) -> PathBuf {
+    let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let clean = match clean.trim().trim_end_matches('.') {
+        "" => "folder",
+        c => c,
+    };
+    let empty = |p: &PathBuf| fs::read_dir(p).map_or(!p.exists(), |mut d| d.next().is_none());
+    (1..).map(|n| base.join(if n == 1 { clean.to_string() } else { format!("{clean} ({n})") })).find(empty).expect("endless")
+}
+
 pub fn free_space(dir: &Path) -> Option<u64> {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
@@ -323,6 +334,18 @@ mod tests {
         assert_eq!(free_name(d.path(), "a.txt"), "a (3).txt");
         fs::create_dir(d.path().join("photos")).unwrap();
         assert_eq!(free_name(d.path(), "photos"), "photos (2)");
+    }
+
+    #[test]
+    fn folder_names_from_the_other_pc_are_made_safe() {
+        let d = tempfile::tempdir().unwrap();
+        let name = |n: &str| free_folder(d.path(), n).file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name("a/b:c"), "a_b_c");
+        assert_eq!(name(".."), "folder");
+        fs::create_dir(d.path().join("Docs")).unwrap();
+        assert_eq!(name("Docs"), "Docs", "an empty folder can be used");
+        fs::write(d.path().join("Docs/x"), "").unwrap();
+        assert_eq!(name("Docs"), "Docs (2)");
     }
 
     #[test]

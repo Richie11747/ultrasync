@@ -11,7 +11,7 @@ use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -241,14 +241,18 @@ impl Engine {
     fn check_path(&self, path: &Path) -> Result<()> {
         ensure!(path.is_absolute(), "choose a folder");
         ensure!(path.parent().is_some_and(|p| p.parent().is_some() || path.components().count() > 2), "PATH_ROOT: a whole disk cannot be shared");
+        ensure!(!path.components().any(|c| c == Component::ParentDir), "choose a folder");
         let lower = |p: &Path| index::key(&p.to_string_lossy().replace('\\', "/")).trim_end_matches('/').to_string();
         let me = lower(path);
+        // A silent PC keeps what others send among data of programs.
+        let inbox = self.home.config()?.inbox.map(|i| lower(&i));
+        let received = inbox.is_some_and(|i| me != i && index::under(&me, &i));
         let system = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"];
         for s in system.iter().filter_map(std::env::var_os).map(PathBuf::from).chain([self.home.path().to_path_buf()]) {
             let s = lower(&s);
             // Tests keep their folders in the temporary one, inside LOCALAPPDATA.
             let temporary = index::under(&me, &lower(&std::env::temp_dir()));
-            ensure!(!index::under(&s, &me) && (temporary || !index::under(&me, &s)), "PATH_SYSTEM: this folder belongs to Windows or to programs");
+            ensure!(!index::under(&s, &me) && (temporary || received || !index::under(&me, &s)), "PATH_SYSTEM: this folder belongs to Windows or to programs");
         }
         if let Some(p) = paths::profile() {
             ensure!(lower(&p) != me, "PATH_SYSTEM: choose a folder inside your profile, for example Documents");
@@ -637,5 +641,23 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_of_programs_are_not_shared_except_received_files() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Home::open(Some(d.path().into())).unwrap();
+        let data = PathBuf::from(std::env::var_os("ProgramData").unwrap()).join("UltraSync");
+        let engine = Engine::new(home.clone(), Links::new(home.clone())).unwrap();
+        let fine = |p: &str| engine.check_path(&data.join(p)).is_ok();
+        assert!(!fine("files/Docs"));
+        home.change_config(|c| c.inbox = Some(data.join("files"))).unwrap();
+        assert!(fine("files/Docs"));
+        assert!(!fine("files") && !fine("work") && !fine("files/../work") && !fine("files2"));
     }
 }

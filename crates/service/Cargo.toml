@@ -1,0 +1,21 @@
+[package]
+name = "usync-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+usync-core.workspace = true
+usync-net.workspace = true
+usync-jobs.workspace = true
+usync-agent.workspace = true
+anyhow.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+windows-sys.workspace = true
+windows-service = "0.8"
+
+[dev-dependencies]
+tempfile.workspace = true

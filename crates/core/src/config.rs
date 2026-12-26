@@ -33,6 +33,19 @@ pub struct Config {
     pub inbox: Option<PathBuf>,
     /// Last commands with their folders, newest first.
     pub recent: Vec<(PathBuf, String)>,
+    /// Projects whose files that look like passwords may go to paired PCs.
+    pub secrets_from: Vec<PathBuf>,
+    /// Whether silent PCs wake up together with this one.
+    pub wake: bool,
+    /// Folder for the copies of projects, or none for one in this home.
+    pub work: Option<PathBuf>,
+    /// Folder with programs for commands, if this PC has none of its own.
+    pub tools: Option<PathBuf>,
+    /// Name of the pipe behind which another account does all work.
+    pub worker: Option<String>,
+    /// Name of the pipe behind which the system account does a few fixed things,
+    /// such as putting this PC to sleep.
+    pub manager: Option<String>,
 }
 
 impl Default for Config {
@@ -45,11 +58,22 @@ impl Default for Config {
             clipboard: false,
             inbox: None,
             recent: vec![],
+            secrets_from: vec![],
+            wake: true,
+            work: None,
+            tools: None,
+            worker: None,
+            manager: None,
         }
     }
 }
 
 impl Config {
+    pub fn may_send_secrets(&self, dir: &Path) -> bool {
+        let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase().replace('/', "\\"));
+        self.secrets_from.iter().any(|p| low(dir).starts_with(low(p)))
+    }
+
     pub fn inbox(&self) -> Result<PathBuf> {
         match &self.inbox {
             Some(d) => Ok(d.clone()),
@@ -92,6 +116,16 @@ impl Home {
         let config = Config::default();
         write_json(&path, &config)?;
         Ok(config)
+    }
+
+    /// Where commands of paired PCs run.
+    pub fn work(&self) -> Result<PathBuf> {
+        Ok(self.config()?.work.unwrap_or_else(|| self.0.join("workspaces")))
+    }
+
+    /// Where the login for Claude Code is kept, readable only by this account.
+    pub fn token_file(&self) -> PathBuf {
+        self.0.join("claude.bin")
     }
 
     pub fn save_config(&self, config: &Config) -> Result<()> {
@@ -184,6 +218,14 @@ mod tests {
         assert_eq!(home.peers().unwrap(), vec![peer("2.2.2.2:2")]);
         assert_eq!(home.remove_peer("b").unwrap(), 1);
         assert!(home.peers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn secrets_are_allowed_for_whole_folders() {
+        let c = Config { secrets_from: vec![r"C:\Work\App".into()], ..Default::default() };
+        for (dir, may) in [(r"c:\work\app", true), ("C:/Work/App/sub", true), (r"C:\Work\App2", false), (r"C:\Work", false)] {
+            assert_eq!(c.may_send_secrets(Path::new(dir)), may, "{dir}");
+        }
     }
 
     #[test]

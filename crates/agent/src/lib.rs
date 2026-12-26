@@ -14,9 +14,11 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use usync_core::{
     protocol::{Open, OpenKind, Reply, MAX_PROBE_BYTES},
+    secret,
     sysinfo::SystemInfo,
-    Fingerprint, Home,
+    Config, Fingerprint, Home,
 };
+use usync_jobs::{apart, tools};
 use usync_net::{
     client::HANDSHAKE_TIMEOUT,
     frame,
@@ -28,11 +30,13 @@ use usync_sync::Engine;
 pub mod clipboard;
 pub mod firewall;
 pub mod inbox;
+pub mod manager;
 pub mod pair;
 pub mod power;
 
 pub use clipboard::Clipboard;
 pub use inbox::Inbox;
+pub use manager::Act;
 
 const MAX_CONNECTIONS: usize = 128;
 
@@ -46,7 +50,6 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// Must be called inside the tokio runtime.
     pub fn new(home: Home) -> Result<Arc<Self>> {
         let links = Links::new(home.clone());
         let hub = Arc::new(Self {
@@ -65,10 +68,26 @@ impl Hub {
                 }
             })
         }));
-        tokio::spawn(hub.folders.clone().run());
-        tokio::spawn(hub.links.clone().run());
-        hub.clipboard.clone().start();
+        if let Some(all) = hub.home.config()?.tools {
+            hub.links.on_tools(move || tools::ready(&all));
+        }
         Ok(hub)
+    }
+
+    /// Begins to work. Must be called once, inside the tokio runtime.
+    pub fn start(self: &Arc<Self>) -> Result<()> {
+        let c = self.home.config()?;
+        // A silent PC has nobody who would copy something.
+        if c.worker.is_none() {
+            self.clipboard.clone().start();
+        }
+        match c.worker {
+            Some(name) => drop(tokio::spawn(apart::attend(self.home.clone(), name))),
+            None => usync_jobs::task::resume(&self.home).unwrap_or_else(|e| eprintln!("tasks: {e:#}")),
+        }
+        tokio::spawn(self.folders.clone().run());
+        tokio::spawn(self.links.clone().run());
+        Ok(())
     }
 
     /// Serves until the listener fails.
@@ -130,7 +149,16 @@ impl Hub {
 
 /// Runs a whole PC on one listener. For tests.
 pub async fn serve(home: Home, listener: TcpListener) -> Result<()> {
-    Hub::new(home)?.serve(listener).await
+    let hub = Hub::new(home)?;
+    hub.start()?;
+    hub.serve(listener).await
+}
+
+/// The settings, if other PCs may use this one.
+fn helping(home: &Home) -> Result<Config> {
+    let c = home.config()?;
+    ensure!(c.helper, "HELPER_OFF: {} does not work for other PCs, turn it on there in Settings", c.name);
+    Ok(c)
 }
 
 async fn dispatch(home: &Home, s: &mut Stream, kind: OpenKind) -> Result<()> {
@@ -160,18 +188,36 @@ async fn dispatch(home: &Home, s: &mut Stream, kind: OpenKind) -> Result<()> {
             frame::write(s, &Reply::Ok).await?;
             probe::send(s, bytes).await?;
         }
-        OpenKind::Run(run) => usync_jobs::run::serve(home, s, run).await?,
-        OpenKind::Tasks => frame::write(s, &Reply::Tasks(usync_jobs::task::list(home)?)).await?,
-        OpenKind::Result { task } => usync_jobs::task::result(home, s, &task).await?,
-        OpenKind::Cancel { task } => {
-            usync_jobs::task::cancel(home, &task).await?;
-            frame::write(s, &Reply::Ok).await?;
+        OpenKind::Run(_) | OpenKind::Tasks | OpenKind::Result { .. } | OpenKind::Cancel { .. } | OpenKind::Finish { .. } => {
+            let c = home.config()?;
+            // What was started before the permission was taken away may be fetched.
+            ensure!(c.helper || !matches!(kind, OpenKind::Run(_)), "HELPER_OFF: {} does not work for other PCs, turn it on there in Settings", c.name);
+            match &c.worker {
+                Some(name) => apart::forward(name, s, kind).await?,
+                None => usync_jobs::serve(home, s, kind).await?,
+            }
         }
         OpenKind::Power(p) => {
-            let c = home.config()?;
-            ensure!(c.helper, "HELPER_OFF: {} does not work for other PCs", c.name);
+            let c = helping(home)?;
+            match &c.manager {
+                Some(name) => manager::ask(name, &Act::Power(p)).await?,
+                None => power::act(p)?,
+            }
             frame::write(s, &Reply::Ok).await?;
-            power::act(p)?;
+        }
+        OpenKind::Token { token } => {
+            helping(home)?;
+            secret::save(&home.token_file(), token.trim())?;
+            apart::token_changed();
+            frame::write(s, &Reply::Ok).await?;
+        }
+        OpenKind::Tool { key, files } => {
+            helping(home)?;
+            tools::serve(home, s, &key, files).await?;
+        }
+        OpenKind::Update { signed, bytes } => {
+            let name = helping(home)?.manager.context("NOT_SILENT: this PC updates itself")?;
+            manager::update(&name, signed, bytes, s).await?;
         }
         OpenKind::Link | OpenKind::Reverse { .. } | OpenKind::Sync { .. } | OpenKind::Files { .. } | OpenKind::Clip { .. } => {
             unreachable!("handled by the hub")

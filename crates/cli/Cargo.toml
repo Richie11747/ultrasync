@@ -20,7 +20,12 @@ usync-app.workspace = true
 usync-core.workspace = true
 usync-net.workspace = true
 usync-jobs.workspace = true
+usync-service.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

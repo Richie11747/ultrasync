@@ -99,6 +99,7 @@ function toast(text, bad) {
 
 /** Texts for the errors that people can do something about. */
 function explain(e) {
+  const text = String(e.message ?? e);
   const known = [
     ["OFFLINE", L("UltraSync was closed. Open it again.", "UltraSync bol ukončený. Otvor ho znova.")],
     ["FIREWALL_DECLINED", L("Windows did not allow it. Try again and answer Yes.", "Windows to nepovolil. Skús to znova a potvrď Áno.")],
@@ -124,6 +125,30 @@ function explain(e) {
     ["WAKE_UNKNOWN", L("Connect to that PC once first, so that UltraSync learns its address.", "Najprv sa k tomu PC aspoň raz pripoj, aby UltraSync poznal jeho adresu.")],
     ["CANCELLED", L("Cancelled.", "Zrušené.")],
     ["NO_COMMAND", L("Write a command.", "Napíš príkaz.")],
+    ["NOT_GIT", L("Claude's result comes back through git, and this folder is not a git project. Run git init and a first commit in it.", "Výsledok od Clauda sa vracia cez git a tento priečinok nie je git projekt. Spusti v ňom git init a sprav prvý commit.")],
+    ["GIT_MISSING", L("Git is not installed.", "Git nie je nainštalovaný.")],
+    ["GIT_SHALLOW", L("Only a part of the git history is here. Run git fetch --unshallow in the project.", "Je tu len časť histórie gitu. Spusti v projekte git fetch --unshallow.")],
+    ["GIT_BUSY", L("First finish or cancel the merge or rebase in this project.", "Najprv v tomto projekte dokonči alebo zruš rozrobený merge alebo rebase.")],
+    ["SECRET_IN_GIT", L("In git there is a file that looks like a password, so nothing was sent: ", "V gite je súbor, ktorý vyzerá ako heslo, preto sa nič neposlalo: ") + text.split("SECRET_IN_GIT: ")[1] + L(".", ".")],
+    ["CHANGED_HERE", L("You have changed the same places in the meantime, so nothing was overwritten. Choose Continue and let Claude join it.", "Tie isté miesta si medzitým zmenil, preto sa nič neprepísalo. Zvoľ Pokračovať a nechaj Clauda, nech to spojí.")],
+    ["NO_CHANGES", L("No file was changed.", "Žiadny súbor sa nezmenil.")],
+    ["CLAUDE_MISSING", L("Claude Code is not on the other PC.", "Na druhom PC nie je Claude Code.")],
+    ["CLAUDE_NO_AUTO", L("Claude Code did not start in the mode in which it can work alone, so it was ended. Update Claude Code on the other PC.", "Claude Code sa nespustil v režime, v ktorom vie pracovať sám, preto bol ukončený. Aktualizuj Claude Code na druhom PC.")],
+    ["CLAUDE_LOGIN", L("Claude Code is not logged in on the other PC. Give it a login in Settings.", "Na druhom PC nie je Claude Code prihlásený. Prihlásenie mu dáš v Nastaveniach.")],
+    ["SESSION_GONE", L("The session of Claude Code was not found.", "Relácia Claude Code sa nenašla.")],
+    ["RULES_DAMAGED", L("The settings of Claude Code cannot be read, and without your rules it must not work alone. Repair settings.json.", "Nastavenia Claude Code sa nedajú prečítať a bez tvojich pravidiel nesmie pracovať sám. Oprav settings.json.")],
+    ["PART_MISSING", L("The part of UltraSync that runs commands is not running on the other PC. Restart that PC.", "Na druhom PC nebeží časť UltraSyncu, ktorá spúšťa príkazy. Reštartuj ho.")],
+    ["PART_FALSE", L("Another program on that PC pretends to be UltraSync. Nothing was started.", "Iný program na tom PC sa vydáva za UltraSync. Nič sa nespustilo.")],
+    ["DISK_OPEN", L("A disk is connected to that PC that anyone can read, usually a USB stick. Nothing runs there until it is disconnected: ", "Na tom PC je pripojený disk, ktorý môže čítať ktokoľvek, zvyčajne USB kľúč. Kým ho neodpojíš, nič sa tam nespustí: ") + text.split("DISK_OPEN: ")[1]],
+    ["TOKEN_WRONG", L("This is not the token. It is long and begins with sk-ant-.", "Toto nie je token. Je dlhý a začína sa na sk-ant-.")],
+    ["ADMIN_DECLINED", L("Windows did not allow it. Try again and answer Yes.", "Windows to nepovolil. Skús to znova a potvrď Áno.")],
+    ["ADMIN_NEEDED", L("This needs administrator rights on this PC.", "Na toto treba na tomto PC práva správcu.")],
+    ["FOLDER_TAKEN", L("There is a folder of another program where UltraSync wants to keep its data: ", "Tam, kde chce mať UltraSync svoje dáta, je priečinok iného programu: ") + text.split("FOLDER_TAKEN: ")[1]],
+    ["SILENT_HERE", L("This PC only works for others.", "Tento PC iba pracuje pre iné.")],
+    ["POWER_DENIED", L("Windows on that PC does not allow it.", "Windows na tom PC to nepovolil.")],
+    ["UPDATE_RUNS", L("Another version is just being tried there.", "Práve sa tam skúša iná verzia.")],
+    ["UPDATE_FOREIGN", L("That PC belongs to another one and takes new versions only from it.", "Ten PC patrí inému a nové verzie berie iba od neho.")],
+    ["UPDATE_OLD", L("There is already a newer version there.", "Je tam už novšia verzia.")],
     ["PORT_TAKEN", L("Another program uses the port of UltraSync, perhaps an older usync window. Close it.", "Port UltraSyncu používa iný program, možno staršie okno usync. Zavri ho.")],
     ["protocol", L("The two PCs have different versions. Update UltraSync on both.", "Na počítačoch sú rôzne verzie. Aktualizuj UltraSync na oboch.")],
     ["GONE", L("It no longer exists.", "Už to neexistuje.")],
@@ -135,7 +160,6 @@ function explain(e) {
     ["cannot be read on the other", L("Cannot be read on the other PC.", "Na druhom PC sa nedá prečítať.")],
     ["changed during", L("It is being changed right now. It will be tried again.", "Práve sa mení. Skúsi sa to znova.")],
   ];
-  const text = String(e.message ?? e);
   return known.find(([k]) => text.includes(k))?.[1] ?? text;
 }
 
@@ -150,6 +174,7 @@ async function go(what, args = {}, done) {
     if (typeof done === "string") toast(done);
     return v ?? true;
   } catch (e) {
+    ui.failed = String(e.message);
     toast(explain(e), true);
   } finally {
     ui.busy.delete(id);
@@ -162,6 +187,7 @@ async function refresh() {
   try {
     S = await call("state");
     document.documentElement.lang = S.lang;
+    if (S.silent) return draw();
     if (dropped !== null && S.dropped[0] !== dropped && S.dropped[1].length) await onDrop(S.dropped);
     dropped = S.dropped[0];
     if (!S.peers.length && ui.page === "home" && S.pairing.step.state === "off") await call("pair_start");
@@ -189,6 +215,7 @@ const toggle = (label, hint, on, name) => html`<div class="row">
   <div class="grow"><h3 id="t-${name}">${label}</h3><p class="soft small">${hint}</p></div>
   <button class="switch" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="t-${name}" ${act(name, { on: !on })}></button></div>`;
 const other = () => S.peers.find((p) => p.online) ?? S.peers[0];
+const silent = (p) => p?.stats?.silent;
 const peerName = (id) => S.peers.find((p) => p.id === id)?.name ?? L("the other PC", "druhý PC");
 
 function folderState(f) {
@@ -246,9 +273,19 @@ function link(p) {
   return html`<div class="stack" data-key="${p.id}"><div class="pair">
     ${pc(S.me.name, S.me.system, L("This PC", "Tento PC"), true)}
     <div class="wire${p.online ? " on" : ""}" role="img" aria-label="${p.online ? L("Connected", "Spojené") : L("Not connected", "Nespojené")}"></div>
-    ${pc(p.name, s?.system, p.online ? s?.system.cpu ?? L("Connected", "Pripojený") : L("Off, or UltraSync is not open there", "Vypnutý alebo tam nebeží UltraSync"), p.online, button)}</div>
-    ${old && html`<div class="note warn"><div class="grow">${explain(p.error)}</div><button class="btn" ${act("page", { page: "settings" })}>${L("Update", "Aktualizovať")}</button></div>`}
+    ${pc(p.name, s?.system, p.online ? s?.system.cpu ?? L("Connected", "Pripojený") : silent(p) ? L("Asleep", "Spí") : L("Off, or UltraSync is not open there", "Vypnutý alebo tam nebeží UltraSync"), p.online, button)}</div>
+    ${bringing(p)}
+    ${old && !silent(p) && html`<div class="note warn"><div class="grow">${explain(p.error)}</div><button class="btn" ${act("page", { page: "settings" })}>${L("Update", "Aktualizovať")}</button></div>`}
     ${!p.online && !old && html`<div class="row soft small"><span class="grow">${L("What you send or start now waits and goes as soon as it is on.", "Čo teraz pošleš alebo spustíš, počká a odíde, len čo sa zapne.")}</span><button class="btn plain" ${act("retry")}>${L("Connect now", "Spojiť hneď")}</button></div>`}</div>`;
+}
+
+/** What a silent PC is just getting from here. Nobody has to do anything about it. */
+function bringing(p) {
+  const s = p.step;
+  if (!s) return;
+  const what = { update: L("the new UltraSync", "novú verziu UltraSyncu"), node: "Node", git: "Git", claude: "Claude Code" }[s.what] ?? s.what;
+  if (s.error) return html`<div class="note warn"><div class="grow"><h3>${L(`${p.name} could not get ${what}`, `Na ${p.name} sa nepodarilo dostať ${what}`)}</h3><p class="small">${explain(s.error)} ${L("It is tried again in a few minutes.", "O pár minút sa to skúsi znova.")}</p></div></div>`;
+  return html`<div class="stack small"><div class="row"><span class="grow">${L(`Bringing ${what} to ${p.name}`, `Prenášam na ${p.name}: ${what}`)}</span><span class="soft num">${s.total > 0 && `${size(s.done)} / ${size(s.total)}`}</span></div>${bar((100 * s.done) / (s.total || 1))}</div>`;
 }
 
 function sending() {
@@ -284,16 +321,73 @@ function folders() {
 }
 
 function running() {
-  const p = other(), f = ui.form, name = p.name;
-  if (p.online && p.stats && !p.stats.helper && !S.tasks.length)
+  const p = other(), f = ui.form, name = p.name, list = S.tasks.filter((t) => !t.shift);
+  if (p.online && p.stats && !p.stats.helper && !list.length)
     return html`<section><h2>${L("Let the other PC work", "Nechať pracovať druhý PC")}</h2><div class="card pad"><p>${L(`Builds, tests and other commands can run on ${name}. Turn it on there: Settings, “This PC helps”.`, `Preklad kódu, testy a iné príkazy môžu bežať na ${name}. Zapni to tam: Nastavenia, „Tento PC pomáha“.`)}</p></div></section>`;
   return html`<section><h2>${L(`Run on ${name}`, `Spustiť na ${name}`)}</h2>
     <div class="card"><div class="pad stack"><div class="run">
         <label class="field">${L("Project folder", "Priečinok projektu")}<span class="row tight"><input type="text" data-f="dir" value="${f.dir ?? S.recent[0]?.[0] ?? ""}" placeholder="D:\\projekt" spellcheck="false"><button class="btn" ${act("run_pick")}>${L("Choose", "Vybrať")}</button></span></label>
         <label class="field">${L("Command", "Príkaz")}<span class="row tight"><input type="text" class="mono" data-f="command" value="${f.command ?? ""}" placeholder="npm test" spellcheck="false" data-enter="run_start"><button class="btn main" ${act("run_start")}>${L("Run", "Spustiť")}</button></span></label></div>
       ${S.recent.length > 0 && html`<div class="wrap">${S.recent.map(([dir, command]) => html`<button class="chip" title="${dir}" ${act("run", { dir, command })}><span class="mono cut">${command}</span><span class="soft cut">${base(dir)}</span></button>`)}</div>`}
-      ${!S.tasks.length && html`<p class="soft small">${L("The folder is copied there and changed files come back by themselves. You can turn this PC off meanwhile.", "Priečinok sa tam skopíruje a zmenené súbory sa vrátia samy. Tento PC môžeš medzitým vypnúť.")}</p>`}</div>
-      ${S.tasks.length > 0 && html`<div class="rows after">${S.tasks.map(task)}</div>`}</div></section>`;
+      ${!list.length && html`<p class="soft small">${L("The folder is copied there and changed files come back by themselves. You can turn this PC off meanwhile.", "Priečinok sa tam skopíruje a zmenené súbory sa vrátia samy. Tento PC môžeš medzitým vypnúť.")}</p>`}</div>
+      ${list.length > 0 && html`<div class="rows after">${list.map(task)}</div>`}</div></section>`;
+}
+
+/* ---------- work for Claude Code on the other PC ---------- */
+
+const time = (ms) => new Date(ms).toLocaleTimeString(S.lang, { hour: "numeric", minute: "2-digit" });
+/** The few signs of Markdown that matter, the rest stays as it was written. */
+const marked = (text) => new Raw(esc(text).replace(/`([^`\n]+)`/g, '<span class="mono">$1</span>').replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/^#+ +(.+)$/gm, "<b>$1</b>").replace(/^(\s*)[-*] /gm, "$1• "));
+
+/** May this PC be closed? Only once everything is there and Claude has answered. */
+function departure() {
+  const work = S.tasks.filter(open), p = other();
+  if (!work.some((t) => t.shift)) return;
+  const handed = work.every((t) => t.handed), answers = S.tasks.some((t) => t.shift?.answers && (open(t) || S.now - t.ended < 600000));
+  if (handed && answers && p.online)
+    return html`<div class="note tint" data-key="leave"><div class="grow"><h3>${L("You can close this PC", "Laptop môžeš zavrieť")}</h3><p class="small">${L(`Claude is working on ${p.name}. The result comes when you open this PC again.`, `Claude pracuje na ${p.name}. Výsledok príde, keď laptop znova otvoríš.`)}</p></div></div>`;
+  if (handed && !p.online) return;
+  return html`<div class="note warn" data-key="leave"><div class="grow"><h3>${L("Do not close this PC yet", "Laptop ešte nezatváraj")}</h3><p class="small">${
+    !p.online ? L(`${p.name} is off. The work is handed over once it is on.`, `${p.name} je vypnutý. Práca sa odovzdá, keď sa zapne.`)
+    : !handed ? L("The work is just being handed over.", "Práca sa práve odovzdáva.") : L("Waiting for the first answer of Claude.", "Čakám, kým sa Claude prvýkrát ozve.")}</p></div></div>`;
+}
+
+function night() {
+  const p = other(), list = S.tasks.filter((t) => t.shift);
+  if (p.online && p.stats && !p.stats.helper && !list.length) return;
+  const start = (main) => html`<button class="btn${main ? " main" : ""}" ${act("shift_new")}>${L("Hand work over", "Odovzdať prácu")}</button>`;
+  return html`<section><div class="head"><h2>${L("Night shift", "Nočná zmena")}</h2>${list.length > 0 && start()}</div>${departure()}
+    <div class="card rows">${list.length ? list.map(shift) : html`<div class="row"><p class="grow">${L(`Claude goes on with your work on ${p.name}, also when this PC is closed. The result comes back as a new branch, so nothing of yours is overwritten.`, `Claude bude pokračovať v tvojej práci na ${p.name}, aj keď laptop zavrieš. Výsledok príde ako nová vetva, takže sa nič tvoje neprepíše.`)}</p>${start(true)}</div>`}</div></section>`;
+}
+
+function shiftState(t) {
+  const s = t.shift, r = s.back?.report;
+  if (open(t)) {
+    if (t.stopping) return ["work", L("Stopping", "Zastavujem")];
+    if (!t.handed) return ["work", t.state === "waiting" ? L("Waits for the other PC", "Čaká na druhý PC") : L("Handing over", "Odovzdávam")];
+    if (t.state === "waiting") return ["", L("No connection", "Bez spojenia")];
+    return ["work", s.ending ? L("Finishing", "Končí") : s.answers ? L("Claude is working", "Claude pracuje") : t.last ? L("Preparing", "Pripravuje sa") : L("In the queue", "Čaká v rade")];
+  }
+  if (s.adopted) return ["ok", L("Taken over", "Prevzaté")];
+  if (t.state === "stopped") return ["", L("Cancelled", "Zrušené")];
+  if (!r) return ["bad", L("Failed", "Nepodarilo sa")];
+  return { done: ["ok", L("Finished", "Hotovo")], stopped: ["", L("Ended early", "Ukončené skôr")], failed: ["bad", L("Not finished", "Nedokončené")] }[r.ended];
+}
+
+function shift(t) {
+  const s = t.shift, b = s.back, changed = b?.branches.length > 0, until = s.request.until;
+  const b1 = (name, text, kind = "") => html`<button class="btn ${kind}" ${act(name, { id: t.id })}>${text}</button>`;
+  return html`<div class="stack" data-key="k${t.id}"><div class="row"><div class="grow"><h3 class="cut" title="${t.line}">${t.line}</h3>
+    <p class="soft small cut">${base(t.dir)}${open(t) ? until && L(`, until ${time(until)}`, `, do ${time(until)}`) : `, ${ago(t.ended)}`}${open(t) && t.last && html` · <span class="mono">${t.last}</span>`}</p></div>${state(...shiftState(t))}
+    ${open(t) && html`${b1("task_open", L("Output", "Výpis"))}${!t.stopping && (s.answers && t.state === "running" ? b1("task_finish", L("End now", "Ukončiť teraz")) : b1("task_stop", L("Cancel", "Zrušiť")))}`}</div>
+    ${t.error && html`<p class="small state bad wide">${explain(t.error)}</p>`}
+    ${held(t)}
+    ${b?.report.said && html`<div class="said" tabindex="0" role="region" aria-label="${L("Last message of Claude", "Posledná správa od Clauda")}">${marked(b.report.said)}</div>`}
+    ${b && html`<p class="small soft">${changed ? html`${L("Changed:", "Zmenené:")} ${files(b.report.outcome.files)}, ${L("branch", "vetva")} <span class="mono">${b.branches[0]}</span>` : explain("NO_CHANGES")}</p>`}
+    ${!open(t) && html`<div class="wrap">${b?.session && b1("shift_continue", L("Continue with Claude", "Pokračovať s Claudom"), "main")}
+      ${changed && b1("shift_changes", L("Show changes", "Ukázať zmeny"))}${changed && !s.adopted && b1("shift_adopt", L("Take over", "Prevziať"))}
+      ${!changed && (!b || b.report.ended === "failed") && b1("task_again", L("Again", "Znova"))}
+      ${changed && !s.adopted ? b1("shift_discard_ask", L("Throw away", "Zahodiť"), "bad") : b1(changed ? "shift_discard" : "task_forget", L("Done", "Vybavené"), "plain")}</div>`}</div>`;
 }
 
 function taskState(t) {
@@ -307,13 +401,15 @@ function task(t) {
     <p class="soft small cut">${base(t.dir)}, ${t.ended ? ago(t.ended) : span((S.now - t.created) / 1000)}${t.last && html` · <span class="mono">${t.last}</span>`}</p></div>${state(...taskState(t))}
     <button class="btn" ${act("task_open", { id: t.id })}>${L("Output", "Výpis")}</button>
     ${open(t) ? !t.stopping && html`<button class="btn" ${act("task_stop", { id: t.id })}>${L("Stop", "Zastaviť")}</button>` : html`<button class="btn" ${act("task_again", { id: t.id })}>${L("Again", "Znova")}</button><button class="btn plain" ${act("task_forget", { id: t.id })}>${L("Remove", "Odstrániť")}</button>`}</div>
-    ${t.error && html`<p class="small state bad wide">${explain(t.error)}</p>`}</div>`;
+    ${t.error && html`<p class="small state bad wide">${explain(t.error)}</p>`}${held(t)}</div>`;
 }
+/** Files that stayed here. Whether they may go is decided once per project. */
+const held = (t) => t.left_out.length > 0 && html`<div class="row"><p class="small state warn wide">${L("Not sent, because it looks like a password:", "Neposlalo sa, lebo to vyzerá ako heslo:")} ${t.left_out.join(", ")}</p>${!open(t) && html`<button class="btn plain small" ${act("secrets_ask", { dir: t.dir, names: t.left_out })}>${L("Allow", "Povoliť")}</button>`}</div>`;
 
 /* ---------- pages ---------- */
 
 const pages = {
-  home: () => (S.peers.length ? html`${attention()}${S.peers.map(link)}${sending()}${folders()}${running()}` : welcome()),
+  home: () => (S.peers.length ? html`${attention()}${S.peers.map(link)}${night()}${sending()}${folders()}${running()}` : welcome()),
 
   settings() {
     const m = S.me, u = ui.update, c = ui.checks;
@@ -325,6 +421,8 @@ const pages = {
         ${toggle(L("Shared clipboard", "Spoločná schránka"), L("Copy text or a picture on one PC, paste it on the other. Turn it on on both. Passwords are left out if the password manager marks them.", "Text alebo obrázok skopíruješ na jednom PC a vložíš na druhom. Zapni ju na oboch. Heslá sa neposielajú, ak ich správca hesiel označí."), m.clipboard, "set_clipboard")}
         ${toggle(L("Send with the right mouse button", "Posielať pravým tlačidlom"), L("In Explorer, right click a file, then Send to, Other PC. In Windows 11 it is under Show more options.", "V Prieskumníkovi klikni pravým na súbor, potom Odoslať a Druhý PC. Vo Windows 11 je to pod Zobraziť ďalšie možnosti."), m.send_to, "set_send_to")}
         <div class="row"><div class="grow"><h3>${L("Folder for received files", "Priečinok pre prijaté súbory")}</h3><p class="soft small cut" title="${m.inbox}">${m.inbox}</p></div><button class="btn" ${act("inbox_change")}>${L("Change", "Zmeniť")}</button></div>
+        ${S.peers.some(silent) && toggle(L("Wake the silent PC up together with this one", "Budiť tichý PC spolu s týmto"), L("When this PC starts or wakes up. It falls asleep again by itself.", "Keď sa tento PC zapne alebo zobudí. Zaspí potom sám."), m.wake, "set_wake")}
+        ${m.secrets_from.map((dir) => html`<div class="row"><div class="grow"><h3>${L("Passwords may leave the project", "Heslá smú odísť z projektu")} ${base(dir)}</h3><p class="soft small cut" title="${dir}">${dir}</p></div><button class="btn bad" ${act("secrets", { dir, allow: false })}>${L("Forbid", "Zakázať")}</button></div>`)}
       </div></section>
       <section><div class="head"><h2>${L("Connection", "Spojenie")}</h2><button class="btn" ${act("pair_more")}>${L("Pair a PC", "Spárovať PC")}</button></div><div class="card rows">
         ${S.peers.map((p) => html`<div class="row"><div class="grow"><h3 class="cut">${p.name}</h3><p class="soft small mono cut">${p.addr}</p></div>${p.online ? state("ok", L("Connected", "Pripojený")) : state("", L("Off", "Vypnutý"))}<button class="btn bad" ${act("unpair_ask", { peer: p.id })}>${L("Remove", "Odstrániť")}</button></div>`)}
@@ -332,6 +430,8 @@ const pages = {
         <div class="stack"><div class="row"><div class="grow"><h3>${L("Check the connection", "Skontrolovať spojenie")}</h3><p class="soft small">${L("Measures the speed and finds a slow cable or a public network.", "Zmeria rýchlosť a nájde pomalý kábel alebo verejnú sieť.")}</p></div><button class="btn" ${act("check")}${ui.checking ? new Raw(" disabled") : ""}>${ui.checking ? L("Checking…", "Kontrolujem…") : L("Check", "Skontrolovať")}</button></div>
           ${c && html`<div class="stack small">${c.speed && html`<p><b class="num">${num(c.speed.mbps)} Mbit/s</b> ${L("between the PCs, answer in", "medzi PC, odozva")} <span class="num">${c.speed.ms} ms</span></p>`}${c.lines.map((l) => html`<span class="soft">${l}</span>`)}${c.problems.length ? c.problems.map((l) => html`<span class="state warn wide">${l}</span>`) : state("ok", L("No problems found", "Žiadny problém sa nenašiel"))}</div>`}</div>
       </div></section>
+      ${S.peers.filter((p) => p.stats?.helper).map(login)}
+      ${S.peers.length > 0 && !S.peers.some(silent) && html`<section><h2>${L("Silent PC", "Tichý pomocník")}</h2><div class="card rows"><div class="row"><p class="grow">${L("If nobody uses this PC any more, it can work only for the other one: without a keyboard and without logging in.", "Ak už pri tomto PC nikto nesedí, môže pracovať iba pre ten druhý: bez klávesnice a bez prihlasovania.")}</p><button class="btn" ${act("silent_ask")}>${L("Turn this PC into a silent one", "Urobiť z tohto PC tichého pomocníka")}</button></div></div></section>`}
       <section><h2>UltraSync ${S.version}</h2><div class="card rows">
         <div class="row"><p class="grow">${u ? (u.tag ? L(`${u.tag} is installed. Restart UltraSync, and update the other PC too.`, `${u.tag} je nainštalovaná. Reštartuj UltraSync a aktualizuj aj druhý PC.`) : L("This is the newest version.", "Toto je najnovšia verzia.")) : L("Both PCs need the same version.", "Oba PC potrebujú rovnakú verziu.")}</p>
           ${u?.tag ? html`<button class="btn main" ${act("restart")}>${L("Restart UltraSync", "Reštartovať UltraSync")}</button>` : html`<button class="btn" ${act("update")}>${L("Look for updates", "Hľadať aktualizáciu")}</button>`}</div>
@@ -339,6 +439,26 @@ const pages = {
       </div></section>`;
   },
 };
+
+/** The login for Claude Code on another PC, which nobody has to open there. */
+function login(p) {
+  const f = "token:" + p.id, on = p.stats.claude;
+  return html`<section data-key="login-${p.id}"><h2>${L(`Claude on ${p.name}`, `Claude na ${p.name}`)}</h2><div class="card rows">
+    <div class="stack"><div class="row"><p class="grow">${on ? L("Claude Code is logged in there and uses your usual limit.", "Claude Code je tam prihlásený a čerpá z tvojho bežného limitu.") : html`${L("Run", "Spusti na tomto PC")} <span class="mono">claude setup-token</span> ${L("on this PC and paste what it prints. Nobody has to log in there.", "a vlož sem, čo vypíše. Na druhom PC sa netreba prihlasovať.")}`}</p>${on ? state("ok", L("Logged in", "Prihlásený")) : ""}
+      ${on && html`<button class="btn bad" ${act("login_remove", { peer: p.id })}>${L("Take it away", "Odobrať")}</button>`}</div>
+      ${!on && html`<label class="row tight"><input type="password" class="grow" data-f="${f}" value="${ui.form[f] ?? ""}" placeholder="sk-ant-…" aria-label="${L("Token for Claude Code", "Token pre Claude Code")}" autocomplete="off" spellcheck="false"><button class="btn main" ${act("login_save", { peer: p.id })}${ui.form[f] && p.online ? "" : new Raw(" disabled")}>${L("Save", "Uložiť")}</button></label>`}</div></div></section>`;
+}
+
+/** The only page on a PC that works for another one. */
+function silentPage() {
+  const s = S.silent;
+  if (s.busy) return html`<div class="stack"><h1>${s.on ? L("Making this a usual PC again", "Robím z neho zasa bežný PC") : L("Making this PC a silent one", "Robím z tohto PC tichého pomocníka")}</h1><p>${state("work", L("Windows asks for administrator rights, answer Yes. Then it takes about a minute.", "Windows si vypýta práva správcu, potvrď Áno. Potom to trvá asi minútu."))}</p></div>`;
+  const failed = s.error && html`<div class="note bad"><div class="grow"><h3>${L("It did not work", "Nepodarilo sa to")}</h3><p class="small">${explain(s.error)}</p></div><button class="btn main" ${act("set_silent", { on: !s.on })}>${L("Try again", "Skúsiť znova")}</button></div>`;
+  if (!s.on) return html`<h1>${S.me.name}</h1>${failed}<div><button class="btn" ${act("restart")}>${L("Leave this PC as it was", "Nechať tento PC tak, ako bol")}</button></div>`;
+  return html`<div class="stack"><h1>${L("This PC is a silent helper", "Tento PC je tichý pomocník")}</h1><p class="soft">${L("It works for your other PC, also when nobody is logged in here. You control it from there, and this window may stay closed.", "Pracuje pre tvoj druhý PC, aj keď tu nikto nie je prihlásený. Ovládaš ho odtiaľ a toto okno môže ostať zavreté.")}</p></div>${failed}
+    <div class="card rows"><div class="row"><div class="grow"><h3>${L("Received files", "Prijaté súbory")}</h3><p class="soft small cut" title="${S.files}">${S.files}</p></div><button class="btn" ${act("open", { path: S.files })}>${L("Open", "Otvoriť")}</button></div>
+    <div class="row"><p class="grow">${L("If you want to use this PC yourself again:", "Ak chceš tento PC zasa používať sám:")}</p><button class="btn bad" ${act("usual_ask")}>${L("Make it a usual PC", "Urobiť z neho bežný PC")}</button></div></div>`;
+}
 
 function pairing() {
   const { step, found } = S.pairing;
@@ -374,7 +494,7 @@ const dialogs = {
       <div class="choice" role="radiogroup" aria-label="${L("Direction", "Smer")}">
         ${pick("both", L("The same on both PCs", "Rovnaké na oboch PC"), L("Changes, new files and deletions go both ways.", "Zmeny, nové súbory aj mazanie idú oboma smermi."))}
         ${pick("send", L(`Backup to ${who.name}`, `Záloha na ${who.name}`), L("Nothing that happens there changes this PC.", "Nič, čo sa stane tam, nezmení tento PC."))}</div>
-      <p class="soft small">${L(`${who.name} must confirm and choose where to put it. If there are files in it already, they are joined and nothing is lost.`, `${who.name} to potvrdí a vyberie, kam ho dať. Ak v ňom už sú súbory, spoja sa a nič sa nestratí.`)}</p>
+      <p class="soft small">${silent(who) ? L(`On ${who.name} it is kept among received files.`, `Na ${who.name} sa uloží medzi prijaté súbory.`) : L(`${who.name} must confirm and choose where to put it. If there are files in it already, they are joined and nothing is lost.`, `${who.name} to potvrdí a vyberie, kam ho dať. Ak v ňom už sú súbory, spoja sa a nič sa nestratí.`)}</p>
       <div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button><button class="btn main" ${act("folder_create")}${d.path ? "" : new Raw(" disabled")}>${L("Share", "Zdieľať")}</button></div>`;
   },
   offer(d) {
@@ -408,10 +528,34 @@ const dialogs = {
     const t = S.tasks.find((t) => t.id === d.id);
     if (!t) return null;
     return html`<div class="head"><h2 class="cut mono">${t.line}</h2>${open(t) && !t.stopping && html`<button class="btn" ${act("task_stop", { id: t.id })}>${L("Stop", "Zastaviť")}</button>`}<button class="btn" ${act("close")}>${L("Close", "Zavrieť")}</button></div>
-      <div class="row small">${state(...taskState(t))}<span class="grow"></span><span class="soft">${t.dir}</span></div>
+      <div class="row small">${state(...(t.shift ? shiftState(t) : taskState(t)))}<span class="grow"></span><span class="soft">${t.dir}</span></div>
       ${t.error && html`<p class="state bad wide">${explain(t.error)}</p>`}
       <pre class="out">${(d.lines ?? []).join("\n")}</pre>
-      ${open(t) && html`<p class="soft small">${L("You can close this window. The changed files come back by themselves.", "Okno môžeš zavrieť. Zmenené súbory sa vrátia samy.")}</p>`}`;
+      ${open(t) && html`<p class="soft small">${t.shift ? L("You can close this window, Claude goes on.", "Okno môžeš zavrieť, Claude pokračuje.") : L("You can close this window. The changed files come back by themselves.", "Okno môžeš zavrieť. Zmenené súbory sa vrátia samy.")}</p>`}`;
+  },
+  shift(d) {
+    const p = other(), on = (name) => (d[name] ? new Raw(" checked") : "");
+    const chosen = (d.list ?? []).some((s) => d["s:" + s.id]) || (d.fresh && d.prompt?.trim());
+    return html`<h2>${L(`Hand work over to ${p.name}`, `Odovzdať prácu na ${p.name}`)}</h2>
+      <div class="choice picks" role="group" aria-label="${L("Work", "Práca")}">
+        ${!d.list ? html`<p class="soft">${L("Looking for your sessions…", "Hľadám tvoje relácie…")}</p>` : d.list.map((s) => html`<label data-key="${s.id}"><input type="checkbox" data-d="s:${s.id}"${on("s:" + s.id)}><span class="grow"><b class="cut line">${s.title}</b><span class="soft small">${base(s.dir)}, ${ago(s.changed)}</span></span></label>`)}
+        <label data-key="fresh"><input type="checkbox" data-d="fresh"${on("fresh")}><span class="grow"><b>${L("New task", "Nová úloha")}</b><br><span class="soft small">${L("Without an earlier conversation", "Bez doterajšej konverzácie")}</span></span></label></div>
+      ${d.fresh && html`<label class="field" data-key="dir">${L("Project folder", "Priečinok projektu")}<span class="row tight"><input type="text" data-d="dir" value="${d.dir ?? ""}" placeholder="D:\\projekt" spellcheck="false"><button class="btn" ${act("shift_pick")}>${L("Choose", "Vybrať")}</button></span></label>`}
+      <label class="field" data-key="prompt">${d.fresh ? L("What to do", "Čo má urobiť") : L("What to do (may stay empty)", "Čo má urobiť (nemusíš vyplniť)")}<textarea rows="3" data-d="prompt" placeholder="${L("For example: finish the tests and make sure they pass.", "Napríklad: dokonči testy a skontroluj, že prechádzajú.")}">${d.prompt ?? ""}</textarea></label>
+      <label class="field" data-key="until">${L("Bring back by (may stay empty)", "Vrátiť najneskôr o (nemusíš vyplniť)")}<input type="time" class="short" data-d="until" value="${d.until ?? ""}"></label>
+      <details><summary class="soft">${L("Other options", "Ďalšie možnosti")}</summary><div class="stack under">
+        <label class="field">${L("Model", "Model")}<select class="short" data-d="model">${[["", L("As before", "Ako doteraz")], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]].map(([v, text]) => html`<option value="${v}"${(d.model ?? "") === v ? new Raw(" selected") : ""}>${text}</option>`)}</select></label>
+</div></details>
+      ${d.secret && html`<div class="note warn"><div class="grow"><h3>${base(d.secret.dir)}</h3><p class="small">${explain(d.secret.why)}</p></div><button class="btn" ${act("secret_allow")}>${L("Allow for this project", "Povoliť pre tento projekt")}</button></div>`}
+      <p class="soft small">${L("Claude works alone there. What you would have to approve is refused. It uses your usual limit.", "Claude tam pracuje sám. Čo by si musel schváliť, to sa zamietne. Čerpá z tvojho bežného limitu.")}</p>
+      <div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button><button class="btn main" ${act("shift_start")}${chosen && !d.working ? "" : new Raw(" disabled")}>${d.working ? L("Packing…", "Balím…") : L("Hand over", "Odovzdať")}</button></div>`;
+  },
+  changes(d) {
+    const t = S.tasks.find((t) => t.id === d.id);
+    if (!t) return null;
+    const kind = (l) => (/^(diff|index|---|\+\+\+|###) /.test(l) ? "file" : l[0] === "+" ? "add" : l[0] === "-" ? "del" : l.startsWith("@@") ? "at" : "");
+    return html`<div class="head"><h2 class="cut">${t.line}</h2><button class="btn" ${act("close")}>${L("Close", "Zavrieť")}</button></div>
+      ${d.text == null ? html`<p class="soft">${L("Reading…", "Čítam…")}</p>` : html`<pre class="out diff" tabindex="0">${d.text.split("\n").map((l) => html`<span class="${kind(l)}">${l}\n</span>`)}</pre>`}`;
   },
   confirm(d) {
     return html`<h2>${d.title}</h2><p>${d.text}</p><div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button><button class="btn ${d.bad ? "bad" : "main"}" ${act("confirmed")}>${d.yes}</button></div>`;
@@ -459,7 +603,7 @@ const actions = {
     ui.dialog = null;
     await then();
   },
-  dialog_folder() { ui.dialog = { type: "folder", mode: "both" }; },
+  dialog_folder() { ui.dialog = { type: "folder", mode: silent(other()) ? "send" : "both" }; },
   async folder_pick() {
     const p = await go("pick_folder");
     if (typeof p === "string" && ui.dialog) ui.dialog.path = p;
@@ -527,6 +671,55 @@ const actions = {
     if (now) ui.dialog = { type: "task", id: now, wide: true };
   },
   task_open({ id }) { ui.dialog = { type: "task", id, wide: true }; },
+  async shift_new() {
+    const d = (ui.dialog = { type: "shift", dir: S.recent[0]?.[0] });
+    draw();
+    d.list = (await go("sessions")) ?? [];
+  },
+  async shift_pick() {
+    const p = await go("pick_folder");
+    if (typeof p === "string" && ui.dialog) ui.dialog.dir = p;
+  },
+  async shift_start() {
+    const d = ui.dialog, [h, m] = (d.until || "").split(":").map(Number);
+    const at = new Date();
+    if (d.until) at.setHours(h, m, 0, 0);
+    if (d.until && at <= new Date()) at.setDate(at.getDate() + 1);
+    const common = { prompt: d.prompt ?? "", model: d.model || null, until: d.until ? at.getTime() : null };
+    const secret = (dir) => { if (ui.failed?.includes("SECRET_IN_GIT")) d.secret = { dir, why: ui.failed }; };
+    d.working = true;
+    d.secret = null;
+    let refused = 0;
+    // What was handed over is no longer ticked, so the rest can be tried again.
+    for (const s of d.list.filter((s) => d["s:" + s.id])) {
+      if (await go("handoff", { ...common, session: s.id, title: s.title })) d["s:" + s.id] = false;
+      else refused++, secret(s.dir);
+    }
+    if (d.fresh) {
+      const dir = (d.dir ?? "").trim().replace(/^"|"$/g, "");
+      if (await go("handoff", { ...common, dir })) d.fresh = false;
+      else refused++, secret(dir);
+    }
+    d.working = false;
+    if (!refused && ui.dialog === d) ui.dialog = null;
+  },
+  async secret_allow() {
+    if (await go("secrets", { dir: ui.dialog.secret.dir, allow: true })) ui.dialog.secret = null;
+  },
+  secrets_ask({ dir, names }) {
+    ask(L(`Send passwords from “${base(dir)}”?`, `Posielať heslá z projektu „${base(dir)}“?`), L(`Files like ${names[0]} will go to the other PC from now on, and commands and Claude there can read them. You can take it back in Settings.`, `Súbory ako ${names[0]} budú odteraz odchádzať na druhý PC a príkazy aj Claude ich tam vedia prečítať. Zrušíš to v Nastaveniach.`), L("Allow", "Povoliť"), () => go("secrets", { dir, allow: true }, L("It applies from the next start.", "Platí od ďalšieho spustenia.")), false);
+  },
+  task_finish: ({ id }) => go("task_finish", { id }, L("It ends in a moment and sends what is done.", "O chvíľu skončí a pošle, čo je hotové.")),
+  shift_continue: ({ id }) => go("shift_continue", { id }, L("Claude opens in a new window.", "Claude sa otvorí v novom okne.")),
+  shift_adopt: ({ id }) => go("shift_adopt", { id }, L("The changes are in your project.", "Zmeny sú v tvojom projekte.")),
+  async shift_changes({ id }) {
+    const d = (ui.dialog = { type: "changes", id, wide: true });
+    d.text = await go("shift_changes", { id });
+    if (d.text === undefined && ui.dialog === d) ui.dialog = null;
+  },
+  shift_discard_ask({ id }) {
+    ask(L("Throw the work away?", "Zahodiť túto prácu?"), L("The branch with the changes is deleted. The conversation with Claude stays.", "Vetva so zmenami sa zmaže. Rozhovor s Claudom ostane."), L("Throw away", "Zahodiť"), () => go("shift_discard", { id }));
+  },
   async check() {
     if (ui.checking) return;
     ui.checking = true;
@@ -547,6 +740,18 @@ const actions = {
     if (!on) return go("set_helper", { on });
     ask(L("Let this PC help?", "Má tento PC pomáhať?"), L("Every paired PC will be able to run anything here under your account, for example read and delete your files. Allow it only between your own PCs.", "Každý spárovaný PC tu bude môcť pod tvojím účtom spustiť čokoľvek, napríklad čítať a mazať tvoje súbory. Povoľ to iba medzi vlastnými počítačmi."), L("Allow", "Povoliť"), () => go("set_helper", { on }), false);
   },
+  silent_ask() {
+    const p = other(), shared = S.folders.length > 0;
+    ask(L("Turn this PC into a silent helper?", "Urobiť z tohto PC tichého pomocníka?"), html`${L(`It will only work for ${p.name}: it starts, sleeps and wakes up with it, and nobody has to log in here. Commands from there cannot get to the files on this PC. You can still use this PC and turn it back at any time.`, `Bude pracovať iba pre ${p.name}: s ním zaspí aj sa zobudí a nikto sa tu nemusí prihlasovať. Príkazy odtiaľ sa k súborom na tomto PC nedostanú. Počítač môžeš používať ďalej a kedykoľvek to vrátiť.`)}${shared && html`<br><br>${L("Shared folders and the shared clipboard end here, the files stay.", "Spoločné priečinky a schránka tu skončia, súbory ostanú.")}`}`, L("Continue", "Pokračovať"), () => go("set_silent", { on: true }), false);
+  },
+  usual_ask() {
+    ask(L("Make this a usual PC again?", "Urobiť z neho zasa bežný PC?"), L("Work that is running here now ends. Received files stay.", "Práca, ktorá tu práve beží, sa skončí. Prijaté súbory ostanú."), L("Continue", "Pokračovať"), () => go("set_silent", { on: false }));
+  },
+  async login_save({ peer }) {
+    const f = "token:" + peer;
+    if (await go("login", { peer, token: ui.form[f] }, L("Claude can work there now.", "Claude tam už môže pracovať."))) delete ui.form[f];
+  },
+  login_remove: ({ peer }) => go("login", { peer, token: "" }, L("Taken away.", "Odobraté.")),
   pair_more() {
     if (!S.peers.length) return actions.page({ page: "home" });
     ui.dialog = { type: "pair" };
@@ -573,14 +778,14 @@ const actions = {
 let last = {};
 function draw() {
   if (!S) return;
-  if (S.pairing.step.state === "done" && ui.dialog?.type === "pair") {
+  if (S.pairing?.step.state === "done" && ui.dialog?.type === "pair") {
     toast(L(`Connected with ${S.pairing.step.name}.`, `Spojené s ${S.pairing.step.name}.`));
     close();
   }
   const settings = ui.page === "settings";
   const body = html`<header><b class="brand">UltraSync</b><span class="grow"></span>
-    ${settings ? html`<button class="btn" ${act("page", { page: "home" })}>${L("Back", "Späť")}</button>` : html`<button class="btn plain icon" ${act("page", { page: "settings" })}>${icon(GEAR)}${L("Settings", "Nastavenia")}</button>`}</header>
-    <main><div class="page" data-key="${ui.page}">${offline ? html`<div class="note bad">${explain("OFFLINE")}</div>` : pages[ui.page]()}</div></main>`;
+    ${S.silent ? "" : settings ? html`<button class="btn" ${act("page", { page: "home" })}>${L("Back", "Späť")}</button>` : html`<button class="btn plain icon" ${act("page", { page: "settings" })}>${icon(GEAR)}${L("Settings", "Nastavenia")}</button>`}</header>
+    <main><div class="page" data-key="${ui.page}">${offline ? html`<div class="note bad">${explain("OFFLINE")}</div>` : S.silent ? silentPage() : pages[ui.page]()}</div></main>`;
   const box = ui.dialog && dialogs[ui.dialog.type](ui.dialog);
   if (ui.dialog && !box) ui.dialog = null;
   const layer = box ? html`<div class="dialog${ui.dialog.wide ? " wide" : ""}" role="dialog" aria-modal="true" data-key="${ui.dialog.type}">${box}</div>` : "";

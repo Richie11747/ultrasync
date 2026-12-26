@@ -10,6 +10,7 @@ usync-net.workspace = true
 usync-jobs.workspace = true
 usync-sync.workspace = true
 usync-agent.workspace = true
+usync-service.workspace = true
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 raw-window-handle = "0.6"

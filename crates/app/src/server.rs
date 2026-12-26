@@ -2,7 +2,9 @@
 //! only, and every request needs a random key that only our window knows, so
 //! neither other PCs nor web pages in a browser can use it.
 use crate::{
-    doctor,
+    ahead::{Ahead, Said},
+    care::Care,
+    claude_code, doctor,
     tasks::Tasks,
     tools::{self, Shortcut},
     update,
@@ -17,7 +19,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -29,23 +31,37 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpListener;
-use usync_agent::{firewall, pair::Pairing, power, Hub};
+use usync_agent::{firewall, inbox::free_folder, pair::Pairing, power, Hub};
 use usync_core::{
     clock,
     job::detached,
     lang,
     protocol::{Mode, OpenKind, Power},
-    Fingerprint, Peer,
+    sysinfo, Fingerprint, Peer,
 };
+use usync_jobs::{sessions, shift::Request, snapshot, tools as programs};
 use usync_net::{client::Way, probe};
+use usync_service::{install, Place};
 use usync_sync::session::Deletes;
 
 const HTML: &str = include_str!("../ui/index.html");
 const JS: &str = include_str!("../ui/app.js");
 const CSS: &str = include_str!("../ui/style.css");
+/// On a silent PC the services do all the work, and the window shows only this.
+#[derive(Clone, Debug, Serialize)]
+struct Silent {
+    on: bool,
+    /// It is just being changed.
+    busy: bool,
+    error: Option<String>,
+}
+
 pub struct App {
     pub hub: Arc<Hub>,
+    care: Arc<Care>,
     tasks: Arc<Tasks>,
+    ahead: Arc<Ahead>,
+    silent: Option<Mutex<Silent>>,
     pairing: Pairing,
     key: String,
     firewall: AtomicBool,
@@ -55,11 +71,17 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(hub: Arc<Hub>, ask: Ask) -> Result<Arc<Self>> {
+    /// `silent` is `None` on a usual PC. Otherwise it tells whether the services
+    /// are installed.
+    pub fn new(hub: Arc<Hub>, ask: Ask, silent: Option<bool>) -> Result<Arc<Self>> {
         let mut b = [0; 32];
         getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+        let care = Care::new(hub.clone(), programs::mine);
         Ok(Arc::new(Self {
-            tasks: Tasks::new(hub.clone()),
+            tasks: Tasks::new(hub.clone(), care.clone()),
+            ahead: Ahead::new(hub.clone(), care.clone(), sysinfo::on_battery),
+            care,
+            silent: silent.map(|on| Mutex::new(Silent { on, busy: false, error: None })),
             hub,
             pairing: Default::default(),
             key: b.iter().map(|b| format!("{b:02x}")).collect(),
@@ -73,10 +95,40 @@ impl App {
         &self.key
     }
 
+    /// Begins to work, or to turn this PC into a silent one or back.
+    pub fn start(self: &Arc<Self>, silent: Option<bool>) -> Result<()> {
+        if self.silent.is_some() {
+            if let Some(on) = silent {
+                tokio::spawn(self.clone().change(on));
+            }
+            return Ok(());
+        }
+        self.hub.start()?;
+        self.tasks.resume();
+        tokio::spawn(self.care.clone().run());
+        tokio::spawn(self.ahead.clone().run());
+        let home = self.hub.home.clone();
+        tokio::task::spawn_blocking(move || claude_code::refresh(&home));
+        tokio::spawn(self.clone().listen());
+        Ok(())
+    }
+
+    async fn change(self: Arc<Self>, on: bool) {
+        let Some(silent) = &self.silent else { return };
+        *silent.lock().unwrap() = Silent { on: !on, busy: true, error: None };
+        let home = self.hub.home.clone();
+        let r = tokio::task::spawn_blocking(move || tools::silent(&home, on)).await.map_err(Into::into).and_then(|r| r);
+        if r.is_ok() && !on {
+            return self.ask.restart(None);
+        }
+        let error = r.err().map(|e| format!("{e:#}"));
+        *silent.lock().unwrap() = Silent { on: install::installed(&Place::default()), busy: false, error };
+    }
+
     /// Accepts connections of the other PC. Without a firewall rule nobody
     /// could connect, and Windows would show a confusing question, so then it
     /// listens only on loopback.
-    pub async fn listen(self: Arc<Self>) {
+    async fn listen(self: Arc<Self>) {
         loop {
             let open = firewall::allowed();
             self.firewall.store(open, Ordering::Relaxed);
@@ -110,6 +162,12 @@ impl App {
     fn state(&self) -> Result<Value> {
         let hub = &self.hub;
         let c = hub.home.config()?;
+        if let Some(silent) = &self.silent {
+            return Ok(json!({
+                "version": env!("CARGO_PKG_VERSION"), "lang": lang::t("en", "sk"), "now": clock::now_ms(),
+                "me": { "name": c.name }, "silent": *silent.lock().unwrap(), "files": Place::default().files()?,
+            }));
+        }
         let peers: Vec<Value> = hub
             .home
             .peers()?
@@ -119,7 +177,7 @@ impl App {
                 let s = hub.links.stats(p.fingerprint).or_else(|| hub.links.last_seen(p.fingerprint));
                 json!({
                     "id": p.fingerprint, "name": s.as_ref().map_or(p.name, |s| s.name.clone()), "addr": p.addr,
-                    "online": online, "stats": s, "error": hub.links.error(p.fingerprint),
+                    "online": online, "stats": s, "error": hub.links.error(p.fingerprint), "step": self.care.step(p.fingerprint),
                 })
             })
             .collect();
@@ -139,6 +197,7 @@ impl App {
                 "name": c.name, "system": hub.links.system(), "firewall": self.firewall.load(Ordering::Relaxed),
                 "port_error": *self.port_error.lock().unwrap(), "autostart": Shortcut::Startup.exists(), "send_to": Shortcut::SendTo.exists(),
                 "clipboard": c.clipboard, "helper": c.helper, "inbox": c.inbox()?,
+                "secrets_from": c.secrets_from, "wake": c.wake, "claude": claude_code::connected(),
             },
             "peers": peers,
             "pairing": { "step": step, "found": found },
@@ -146,6 +205,7 @@ impl App {
             "offers": offers,
             "transfers": hub.inbox.list(),
             "tasks": self.tasks.views(),
+            "checks": self.ahead.views(),
             "recent": c.recent,
             "dropped": [dropped.0, dropped.1, dropped.1.iter().any(|p| p.is_dir())],
         }))
@@ -166,11 +226,27 @@ impl App {
         let hub = &self.hub;
         let set = |f: &dyn Fn(&mut usync_core::Config)| hub.home.change_config(|c| f(c)).map(|_| Value::Null);
         use Action::*;
+        let allowed = matches!(a, State | Show | Quit | Restart | Open { .. } | SetSilent { .. });
+        ensure!(self.silent.is_none() || allowed, "SILENT_HERE: this PC only works for others");
         match a {
             State => return self.state(),
             Show => self.ask.show(),
             Quit => self.ask.quit(),
-            Restart => self.ask.restart(),
+            Restart => self.ask.restart(None),
+            SetSilent { on } => {
+                ensure!(!on || !hub.home.peers()?.is_empty(), "NOT_PAIRED");
+                match self.silent {
+                    // The port and the connections have to be free for the services.
+                    None => self.ask.restart(Some(on)),
+                    Some(_) => drop(tokio::spawn(self.clone().change(on))),
+                }
+            }
+            SetWake { on } => return set(&|c| c.wake = on),
+            SetClaude { on } => {
+                let home = hub.home.clone();
+                tokio::task::spawn_blocking(move || claude_code::connect(&home, on)).await??;
+            }
+            Login { peer, token } => self.care.login(&self.peer(peer)?, &token).await?,
             PairStart => self.pairing.start(hub, self.firewall.load(Ordering::Relaxed)),
             PairStop => self.pairing.stop(),
             PairConnect { addrs } => {
@@ -267,10 +343,72 @@ impl App {
                 let peer = self.first()?.context("NOT_PAIRED")?;
                 return Ok(json!(self.tasks.start(&peer, &dir, &command)?));
             }
-            TaskAgain { id } => return Ok(json!(self.tasks.again(&id)?)),
+            TaskAgain { id } => {
+                let peer = self.first()?.context("NOT_PAIRED")?;
+                let tasks = self.tasks.clone();
+                return Ok(json!(tokio::task::spawn_blocking(move || tasks.again(&id, &peer)).await??));
+            }
             TaskStop { id } => self.tasks.stop(&id)?,
             TaskForget { id } => self.tasks.forget(&id),
             TaskOutput { id } => return Ok(json!(self.tasks.output(&id))),
+            TaskFinish { id } => self.tasks.finish(&id).await?,
+            Sessions => return Ok(json!(tokio::task::spawn_blocking(|| sessions::recent(12)).await?)),
+            Handoff { dir, session, title, prompt, model, until } => {
+                let peer = self.first()?.context("NOT_PAIRED")?;
+                let tasks = self.tasks.clone();
+                let work = move || {
+                    let session = session.map(|id| sessions::by_id(&id).context("SESSION_GONE")).transpose()?;
+                    let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).map(String::from);
+                    let title = first(&title).or_else(|| first(&prompt)).or_else(|| session.as_ref().map(|s| s.title.clone())).context("NO_COMMAND")?;
+                    let request = Request {
+                        dir: session.as_ref().map(|s| s.dir.clone()).or(dir).context("NO_COMMAND")?,
+                        session: session.map(|s| s.file),
+                        title: title.chars().take(90).collect(),
+                        prompt,
+                        model,
+                        until,
+                        // Decided for the project in the settings, not by who asks.
+                        secrets: false,
+                    };
+                    tasks.start_shift(&peer, request)
+                };
+                return Ok(json!(tokio::task::spawn_blocking(work).await??));
+            }
+            Secrets { dir, allow } => {
+                let dir = if allow { snapshot::root(&dir).unwrap_or(dir) } else { dir };
+                self.hub.home.change_config(|c| {
+                    c.secrets_from.retain(|p| *p != dir);
+                    if allow {
+                        c.secrets_from.push(dir);
+                    }
+                })?;
+            }
+            ShiftChanges { id } => {
+                let tasks = self.tasks.clone();
+                let mut text = tokio::task::spawn_blocking(move || tasks.changes(&id)).await??;
+                // More than this nobody reads in a window.
+                if let Some((end, _)) = text.char_indices().nth(400_000) {
+                    text.truncate(end);
+                    text += "\n…";
+                }
+                return Ok(json!(text));
+            }
+            ShiftAdopt { id } => {
+                let tasks = self.tasks.clone();
+                tokio::task::spawn_blocking(move || tasks.adopt(&id)).await??;
+            }
+            ShiftDiscard { id } => {
+                let tasks = self.tasks.clone();
+                tokio::task::spawn_blocking(move || tasks.discard(&id)).await??;
+            }
+            ShiftContinue { id } => {
+                let (dir, session, say) = self.tasks.go_on(&id)?;
+                tools::continue_session(&dir, &session, &say)?;
+            }
+            Check { dir, line } => return Ok(json!(self.ahead.ask(&dir, &line).await?)),
+            CheckWait { dir, line, key } => return Ok(json!(self.ahead.wait(&dir, &line, &key).await?)),
+            CheckDone { dir, line, key, here, waited, ready } => self.ahead.done(dir, line, key, here, waited, ready),
+            ChecksForget => self.ahead.forget(),
             Update => return Ok(json!(tokio::task::spawn_blocking(update::run).await??)),
         }
         Ok(Value::Null)
@@ -283,21 +421,14 @@ impl App {
 
     /// Whether the PC should not fall asleep now.
     pub fn wants_awake(&self) -> bool {
+        if self.silent.is_some() {
+            return false;
+        }
         self.hub.home.config().is_ok_and(|c| c.helper)
+            || self.tasks.handing_over()
             || self.hub.inbox.list().iter().any(|t| t.state == usync_agent::inbox::State::Running)
             || self.hub.folders.views().iter().any(|f| f.progress.phase != usync_sync::transfer::Phase::Idle)
     }
-}
-
-/// `name`, or `name (2)` if there is already something in it.
-fn free_folder(base: &Path, name: &str) -> PathBuf {
-    let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
-    let clean = match clean.trim().trim_end_matches('.') {
-        "" => "folder",
-        c => c,
-    };
-    let empty = |p: &PathBuf| std::fs::read_dir(p).map_or(!p.exists(), |mut d| d.next().is_none());
-    (1..).map(|n| base.join(if n == 1 { clean.to_string() } else { format!("{clean} ({n})") })).find(empty).expect("endless")
 }
 
 /// Shows a file or folder in Explorer. Never runs it.
@@ -355,6 +486,14 @@ enum Action {
     SetName { name: String },
     SetClipboard { on: bool },
     SetHelper { on: bool },
+    /// Turns this PC into a silent one, or back.
+    SetSilent { on: bool },
+    /// Whether silent PCs wake up together with this one.
+    SetWake { on: bool },
+    /// Whether Claude Code here uses the other PC, see `claude_code`.
+    SetClaude { on: bool },
+    /// The login for Claude Code on the other PC. Without a token it is taken away.
+    Login { peer: Fingerprint, token: String },
     SetInbox { path: PathBuf },
     SetAutostart { on: bool },
     SetSendTo { on: bool },
@@ -369,6 +508,31 @@ enum Action {
     TaskStop { id: String },
     TaskForget { id: String },
     TaskOutput { id: String },
+    TaskFinish { id: String },
+    Sessions,
+    /// Work for Claude Code on the other PC: a session, or a folder and a prompt.
+    Handoff {
+        dir: Option<PathBuf>,
+        session: Option<String>,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        prompt: String,
+        model: Option<String>,
+        until: Option<u64>,
+    },
+    /// Files that look like passwords may, or may no longer, leave this project.
+    Secrets { dir: PathBuf, allow: bool },
+    ShiftChanges { id: String },
+    ShiftAdopt { id: String },
+    ShiftDiscard { id: String },
+    ShiftContinue { id: String },
+    /// From the stand-in for npm: where should this check run, what did the other
+    /// PC say, and how did it end.
+    Check { dir: PathBuf, line: String },
+    CheckWait { dir: PathBuf, line: String, key: String },
+    CheckDone { dir: PathBuf, line: String, key: String, here: Option<Said>, waited: u64, ready: bool },
+    ChecksForget,
     Update,
 }
 
@@ -416,21 +580,4 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) -> Result<()> {
         .route("/api", post(api))
         .with_state((app, port));
     Ok(axum::serve(listener, router).await?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn folder_names_from_the_other_pc_are_made_safe() {
-        let d = tempfile::tempdir().unwrap();
-        let name = |n: &str| free_folder(d.path(), n).file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(name("a/b:c"), "a_b_c");
-        assert_eq!(name(".."), "folder");
-        std::fs::create_dir(d.path().join("Docs")).unwrap();
-        assert_eq!(name("Docs"), "Docs", "an empty folder can be used");
-        std::fs::write(d.path().join("Docs/x"), "").unwrap();
-        assert_eq!(name("Docs"), "Docs (2)");
-    }
 }

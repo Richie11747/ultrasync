@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    path::PathBuf,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -21,6 +22,7 @@ use tokio::{
 };
 use usync_core::{
     config::{read_json, write_json},
+    paths,
     protocol::{Note, Open, OpenKind, Reply, Stats, HEARTBEAT, HEARTBEAT_LIMIT, PROTOCOL_VERSION},
     sysinfo::{macs, Monitor, SystemInfo},
     Fingerprint, Home, Peer,
@@ -61,6 +63,7 @@ pub struct Links {
     retry: Notify,
     system: Mutex<Option<SystemInfo>>,
     seen: Mutex<HashMap<String, Stats>>,
+    tools: OnceLock<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
 }
 
 impl Links {
@@ -77,12 +80,18 @@ impl Links {
             retry: Notify::new(),
             system: Default::default(),
             seen: Mutex::new(seen),
+            tools: OnceLock::new(),
         })
     }
 
     /// Sets what serves a connection on which the other PC became the client.
     pub fn on_stream(&self, h: Handler) {
         let _ = self.handler.set(h);
+    }
+
+    /// Sets what tells other PCs which programs are here.
+    pub fn on_tools(&self, f: impl Fn() -> Vec<String> + Send + Sync + 'static) {
+        let _ = self.tools.set(Box::new(f));
     }
 
     pub fn home(&self) -> &Home {
@@ -107,7 +116,7 @@ impl Links {
         let mut seen = self.seen.lock().unwrap();
         let old = seen.insert(who.to_string(), s.clone());
         // The rest changes all the time and is not worth writing.
-        if old.is_none_or(|o| (o.name, o.macs) != (s.name.clone(), s.macs.clone())) {
+        if old.is_none_or(|o| (&o.name, &o.app_version, &o.macs, o.silent) != (&s.name, &s.app_version, &s.macs, s.silent)) {
             let _ = write_json(&self.home.path().join(SEEN), &*seen);
         }
     }
@@ -241,6 +250,9 @@ impl Links {
             helper: c.helper,
             clipboard: c.clipboard,
             macs: macs(),
+            silent: c.worker.is_some(),
+            claude: self.home.token_file().exists() || claude_login(),
+            tools: self.tools.get().map(|t| t()).unwrap_or_default(),
         })))
     }
 
@@ -319,10 +331,16 @@ impl Links {
     }
 }
 
+/// Whether the user of this PC is logged in to Claude Code.
+fn claude_login() -> bool {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| Some(paths::profile()?.join(".claude")));
+    dir.is_some_and(|d| d.join(".credentials.json").exists())
+}
+
 /// Reads the first frame of a connection and checks the version.
 pub fn check(open: Open) -> Result<OpenKind> {
     ensure!(
-        open.version == PROTOCOL_VERSION,
+        open.version == PROTOCOL_VERSION || matches!(open.kind, OpenKind::Update { .. }),
         "protocol {} here, {} there; update UltraSync on both PCs",
         PROTOCOL_VERSION,
         open.version

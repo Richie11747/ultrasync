@@ -1,4 +1,8 @@
 //! UltraSync with a window: what people normally use.
+mod ahead;
+mod care;
+pub mod checks;
+mod claude_code;
 mod doctor;
 mod download;
 mod server;
@@ -16,13 +20,15 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use usync_agent::Hub;
 use usync_core::{
     config::{read_json, write_json},
     Home,
 };
+use usync_service::{install, Place};
 
+pub use claude_code::{STAND_INS, STAND_INS_NOTE};
 pub use server::App;
 
 pub struct Options {
@@ -30,6 +36,8 @@ pub struct Options {
     pub hidden: bool,
     /// Print the address instead of opening a window.
     pub no_window: bool,
+    /// Turn this PC into a silent one, or back.
+    pub silent: Option<bool>,
 }
 
 /// How to reach the running program. Only this user can read the file.
@@ -43,12 +51,13 @@ fn running_file(home: &Home) -> PathBuf {
     home.path().join("app.json")
 }
 
-/// Gives a request to an already running UltraSync. False if there is none.
-fn tell_running(home: &Home, request: &serde_json::Value) -> bool {
-    let Ok(Some(r)) = read_json::<Running>(&running_file(home)) else { return false };
-    let ask = || -> std::io::Result<bool> {
+/// Gives a request to an already running UltraSync. `None` if there is none,
+/// otherwise its answer or why it refused.
+pub fn ask_running(home: &Home, request: &Value, patience: Duration) -> Option<Result<Value>> {
+    let r = read_json::<Running>(&running_file(home)).ok()??;
+    let ask = || -> std::io::Result<Vec<u8>> {
         let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], r.port).into(), Duration::from_secs(1))?;
-        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        s.set_read_timeout(Some(patience))?;
         let body = request.to_string();
         write!(
             s,
@@ -57,11 +66,115 @@ fn tell_running(home: &Home, request: &serde_json::Value) -> bool {
             r.key,
             body.len()
         )?;
-        let mut head = [0; 12];
-        s.read_exact(&mut head)?;
-        Ok(&head[9..] == b"200")
+        let mut all = vec![];
+        s.read_to_end(&mut all)?;
+        Ok(all)
     };
-    ask().unwrap_or(false)
+    let all = ask().ok()?;
+    let end = all.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let answer: Value = serde_json::from_slice(&all[end + 4..]).unwrap_or_default();
+    match all.get(9..12)? {
+        b"200" => Some(Ok(answer)),
+        b"422" => Some(Err(anyhow::anyhow!(answer["error"].as_str().unwrap_or("refused").to_string()))),
+        // Something else uses that port now.
+        _ => None,
+    }
+}
+
+fn tell_running(home: &Home, request: &Value) -> bool {
+    matches!(ask_running(home, request, Duration::from_secs(3)), Some(Ok(_)))
+}
+
+/// Starts UltraSync without its window, unless it already runs.
+fn ensure_running(home: &Home) -> Result<()> {
+    let state = json!({ "do": "state" });
+    if tell_running(home, &state) {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let app = Some(exe.with_file_name("UltraSync.exe")).filter(|p: &PathBuf| Path::exists(p)).unwrap_or(exe);
+    usync_core::job::detached(app).arg("--home").arg(home.path()).args(["app", "--hidden"]).spawn()?;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(250));
+        if tell_running(home, &state) {
+            return Ok(());
+        }
+    }
+    bail!("UltraSync does not start")
+}
+
+/// Work for Claude Code on the other PC, from the command line.
+#[derive(Serialize)]
+pub struct Handoff {
+    pub dir: PathBuf,
+    /// Number of the session to go on with.
+    pub session: Option<String>,
+    pub prompt: String,
+    pub model: Option<String>,
+    /// Milliseconds since 1970.
+    pub until: Option<u64>,
+}
+
+/// All tasks of the running UltraSync, the newest one first.
+pub fn tasks(home: &Home) -> Result<Vec<Value>> {
+    ensure_running(home)?;
+    let state = ask_running(home, &json!({ "do": "state" }), Duration::from_secs(10)).context("UltraSync does not answer")??;
+    Ok(state["tasks"].as_array().cloned().unwrap_or_default())
+}
+
+/// Waits for the end of a task, even if that takes all night. Returns the task.
+pub fn wait_for(home: &Home, id: &str) -> Result<Value> {
+    loop {
+        // UltraSync itself may just be starting again after an update.
+        if let Ok(list) = tasks(home) {
+            let task = list.into_iter().find(|t| t["id"] == id).context("the task was removed")?;
+            if !task["ended"].is_null() {
+                return Ok(task);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Hands work over through the running UltraSync and waits until the other PC
+/// has it. Returns the number of the task, and false if that PC is off now: it
+/// will get the work later.
+pub fn hand_over(home: &Home, work: &Handoff) -> Result<(String, bool)> {
+    ensure_running(home)?;
+    let mut request = serde_json::to_value(work)?;
+    request["do"] = "handoff".into();
+    let id = ask_running(home, &request, Duration::from_secs(120)).context("UltraSync does not answer")??;
+    let id = id.as_str().context("unexpected answer")?.to_string();
+    for _ in 0..90 {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(Ok(state)) = ask_running(home, &json!({ "do": "state" }), Duration::from_secs(5)) else { continue };
+        let Some(task) = state["tasks"].as_array().and_then(|l| l.iter().find(|t| t["id"] == id.as_str())) else { bail!("the work was removed") };
+        if let Some(e) = task["error"].as_str() {
+            bail!("{e}");
+        }
+        if task["handed"] == true {
+            return Ok((id, true));
+        }
+    }
+    Ok((id, false))
+}
+
+/// Lets the other PC sleep, restart, shut down or wake up, through the running
+/// UltraSync. Returns its name.
+pub fn power(home: &Home, action: &str) -> Result<String> {
+    ensure_running(home)?;
+    let state = ask_running(home, &json!({ "do": "state" }), Duration::from_secs(10)).context("UltraSync does not answer")??;
+    let peers = state["peers"].as_array().context("SILENT_HERE: this PC only works for others")?;
+    let on = |p: &&Value| p["online"] == true;
+    // With more PCs, the one that this can concern.
+    let peer = if action == "wake" { peers.iter().find(|p| !on(p)) } else { peers.iter().find(on) };
+    let peer = peer.or(peers.first()).context("no paired PC yet, open UltraSync and connect one")?;
+    let request = match action {
+        "wake" => json!({ "do": "wake", "peer": peer["id"] }),
+        _ => json!({ "do": "power_act", "peer": peer["id"], "action": action }),
+    };
+    ask_running(home, &request, Duration::from_secs(30)).context("UltraSync does not answer")??;
+    Ok(peer["name"].as_str().unwrap_or_default().into())
 }
 
 /// Sends files through the running UltraSync, which is started if needed.
@@ -70,39 +183,8 @@ pub fn send(home: &Home, paths: &[PathBuf]) -> Result<()> {
     if let Some(p) = paths.iter().find(|p| !p.exists()) {
         bail!("{} does not exist", p.display());
     }
-    let request = json!({ "do": "send_here", "paths": paths });
-    if tell_running(home, &request) {
-        return Ok(());
-    }
-    let exe = std::env::current_exe()?;
-    let app = Some(exe.with_file_name("UltraSync.exe")).filter(|p: &PathBuf| Path::exists(p)).unwrap_or(exe);
-    usync_core::job::detached(app).arg("--home").arg(home.path()).args(["app", "--hidden"]).spawn()?;
-    for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(250));
-        if tell_running(home, &request) {
-            return Ok(());
-        }
-    }
-    bail!("UltraSync does not start")
-}
-
-/// A window program has no console, so messages go to a file.
-pub fn log_to_file(home: &Home) -> Result<()> {
-    use std::os::windows::io::IntoRawHandle;
-    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-    let dir = home.path().join("logs");
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join("app.log");
-    if std::fs::metadata(&file).is_ok_and(|m| m.len() > 1 << 20) {
-        let _ = std::fs::rename(&file, dir.join("app.old.log"));
-    }
-    let f = std::fs::File::options().create(true).append(true).open(file)?;
-    let h = f.into_raw_handle();
-    // SAFETY: the handle stays open until the program ends.
-    unsafe {
-        SetStdHandle(STD_OUTPUT_HANDLE, h);
-        SetStdHandle(STD_ERROR_HANDLE, h);
-    }
+    ensure_running(home)?;
+    ask_running(home, &json!({ "do": "send_here", "paths": paths }), Duration::from_secs(10)).context("UltraSync does not answer")??;
     Ok(())
 }
 
@@ -113,9 +195,13 @@ impl App {
     }
 }
 
-/// After an update, or when the program was moved.
-fn start_again() -> Result<()> {
-    usync_core::job::detached(std::env::current_exe()?).args(std::env::args_os().skip(1).filter(|a| a != "--hidden")).spawn()?;
+fn start_again(home: &Home, silent: Option<bool>) -> Result<()> {
+    let mut c = usync_core::job::detached(std::env::current_exe()?);
+    c.arg("--home").arg(home.path()).arg("app");
+    if let Some(on) = silent {
+        c.arg("--silent").arg(on.to_string());
+    }
+    c.spawn()?;
     Ok(())
 }
 
@@ -135,12 +221,13 @@ pub fn run(home: Home, options: Options) -> Result<()> {
         (Some(events), ask)
     };
     let (app, url) = runtime.block_on(async {
-        let app = App::new(Hub::new(home.clone())?, ask.clone())?;
+        let installed = install::installed(&Place::default());
+        let app = App::new(Hub::new(home.clone())?, ask.clone(), (installed || options.silent.is_some()).then_some(installed))?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         write_json(&running_file(&home), &Running { port, key: app.key().into() })?;
         tokio::spawn(server::serve(app.clone(), listener));
-        tokio::spawn(app.clone().listen());
+        app.start(options.silent)?;
         tokio::spawn(watch(app.clone(), ask.clone()));
         anyhow::Ok((app.clone(), format!("http://127.0.0.1:{port}/#{}", app.key())))
     })?;

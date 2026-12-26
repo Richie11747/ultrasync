@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::ptr::null_mut;
 use sysinfo::System;
-use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST,
-    IP_ADAPTER_ADDRESSES_LH,
+use windows_sys::Win32::{
+    NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST,
+        IP_ADAPTER_ADDRESSES_LH,
+    },
+    System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,4 +87,23 @@ pub fn macs() -> Vec<[u8; 6]> {
     }
     found.truncate(8);
     found
+}
+
+/// Whether this PC runs on its battery now.
+pub fn on_battery() -> bool {
+    // SAFETY: zeros are valid for this structure, which Windows fills.
+    unsafe {
+        let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 0
+    }
+}
+
+/// Memory of this PC in bytes.
+pub fn ram_total() -> u64 {
+    static TOTAL: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let mut s = System::new();
+        s.refresh_memory();
+        s.total_memory()
+    });
+    *TOTAL
 }

@@ -9,6 +9,7 @@ usync-core.workspace = true
 usync-net.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+getrandom.workspace = true
 ignore.workspace = true
 serde.workspace = true
 serde_json.workspace = true

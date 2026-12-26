@@ -1,7 +1,10 @@
 //! The command line. `UltraSync.exe` and `usync.exe` are the same program; the
 //! first one opens a window, the second one belongs to a terminal.
+mod stand_in;
+
 use anyhow::{bail, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+use serde_json::Value;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -44,6 +47,40 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Let Claude Code go on with this project on the other PC.
+    ///
+    /// It gets the project as it is now, works there without anyone watching,
+    /// and the result comes back as a new git branch. Run by Claude Code, this
+    /// hands over the current session. Example: usync handoff "finish the tests"
+    Handoff {
+        /// What to do. Not needed for a session that knows it.
+        prompt: Vec<String>,
+        /// Project folder, instead of the current one.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Number of the session to go on with.
+        #[arg(long, env = "CLAUDE_CODE_SESSION_ID")]
+        session: Option<String>,
+        /// Start a new session.
+        #[arg(long)]
+        new: bool,
+        /// Wait for the result and show it.
+        #[arg(long)]
+        wait: bool,
+        /// Time at which whatever is done comes back, for example 6:30.
+        #[arg(long, value_parser = until)]
+        until: Option<u64>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Show what the other PC is doing for this one, and what it has finished.
+    Tasks,
+    /// Does the work of a shift in the current folder.
+    #[command(hide = true)]
+    Shift {
+        /// Folder with copies of projects.
+        copies: PathBuf,
+    },
     /// Send files or folders to the other PC.
     Send {
         #[arg(required = true)]
@@ -51,6 +88,11 @@ enum Command {
     },
     /// Show the other PC and its free memory.
     Status,
+    /// Let the other PC sleep, restart, shut down or wake up.
+    Power {
+        #[arg(value_parser = ["sleep", "restart", "shutdown", "wake"])]
+        action: String,
+    },
     /// Open the window.
     #[command(hide = true)]
     App {
@@ -60,10 +102,55 @@ enum Command {
         /// Print the address of the page instead, for tests.
         #[arg(long)]
         no_window: bool,
+        /// Turn this PC into a silent one, or back.
+        #[arg(long)]
+        silent: Option<bool>,
     },
+    /// Print what other PCs recognize this one by, for tests.
+    #[command(hide = true)]
+    Fingerprint,
     /// Allow incoming connections from the local subnet (as administrator).
     #[command(hide = true)]
     Firewall,
+    /// The parts of a silent PC, which nobody uses and Windows starts by itself.
+    #[command(hide = true)]
+    Service {
+        #[command(subcommand)]
+        what: ServiceCommand,
+        /// Another installation next to the real one, for tests.
+        #[arg(long, global = true, default_value = "UltraSync")]
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Turn this PC into a silent one (as administrator).
+    Install {
+        /// Leave the network card as it is, for tests.
+        #[arg(long)]
+        no_wake: bool,
+    },
+    /// Make it a usual PC again (as administrator). Received files stay.
+    Remove,
+    Receiver,
+    Worker,
+    Manager,
+}
+
+/// The next time the clock shows this, in milliseconds since 1970.
+fn until(text: &str) -> Result<u64, String> {
+    let parse = || {
+        let (h, m) = text.split_once(':')?;
+        let (h, m): (u64, u64) = (h.parse().ok()?, m.parse().ok()?);
+        (h < 24 && m < 60).then_some(h * 60 + m)
+    };
+    let wanted = parse().ok_or("use a time like 6:30")?;
+    let now = usync_core::clock::local();
+    let part = |r: std::ops::Range<usize>| now[r].parse::<u64>().unwrap_or(0);
+    let current = part(11..13) * 60 + part(14..16);
+    let minutes = if wanted > current { wanted - current } else { wanted + 24 * 60 - current };
+    Ok(usync_core::clock::now_ms() + minutes * 60_000)
 }
 
 /// Whether a double click made the console window we are in.
@@ -75,11 +162,17 @@ fn own_console() -> bool {
 
 /// `window` tells whether this program has no console of its own.
 pub fn main(window: bool) -> Result<()> {
+    if let Some(program) = stand_in::program() {
+        std::process::exit(stand_in::run(program)?);
+    }
     let cli = Cli::parse();
+    if let Some(Command::Service { what, id }) = cli.command {
+        return service(cli.home, what, &id);
+    }
     let home = Home::open(cli.home)?;
     let command = match cli.command {
         Some(c) => c,
-        None if window => Command::App { hidden: false, no_window: false },
+        None if window => Command::App { hidden: false, no_window: false, silent: None },
         None if own_console() => {
             let app = std::env::current_exe()?.with_file_name("UltraSync.exe");
             if app.exists() {
@@ -88,20 +181,68 @@ pub fn main(window: bool) -> Result<()> {
             }
             // SAFETY: no arguments. Nothing was printed to the console yet.
             unsafe { windows_sys::Win32::System::Console::FreeConsole() };
-            Command::App { hidden: false, no_window: false }
+            Command::App { hidden: false, no_window: false, silent: None }
         }
         None => return Ok(Cli::command().print_help()?),
     };
     match command {
-        Command::App { hidden, no_window } => {
+        Command::App { hidden, no_window, silent } => {
             usync_core::job::end_children_with_us()?;
             if !no_window {
-                usync_app::log_to_file(&home)?;
+                usync_core::log::to_file(&home.path().join("logs"), "app")?;
             }
-            usync_app::run(home, usync_app::Options { hidden, no_window })
+            usync_app::run(home, usync_app::Options { hidden, no_window, silent })
         }
         Command::Send { paths } => usync_app::send(&home, &paths),
+        Command::Power { action } => {
+            let name = usync_app::power(&home, &action)?;
+            match action.as_str() {
+                "wake" => println!("The signal for {name} was sent. Starting may take a minute."),
+                "sleep" => println!("{name} goes to sleep."),
+                _ => println!("{name} begins in 30 seconds."),
+            }
+            Ok(())
+        }
+        Command::Tasks => {
+            let list = usync_app::tasks(&home)?;
+            if list.is_empty() {
+                println!("The other PC has nothing from this one.");
+            }
+            list.iter().for_each(show_task);
+            Ok(())
+        }
+        Command::Handoff { prompt, dir, session, new, wait, until, model } => {
+            let dir = std::path::absolute(dir)?;
+            let work = usync_app::Handoff { dir, session: session.filter(|_| !new), prompt: prompt.join(" "), model, until };
+            let (id, there) = usync_app::hand_over(&home, &work)?;
+            if there {
+                println!("The other PC has it. This one may sleep now.");
+            } else {
+                println!("The other PC is off or busy. It gets the work as soon as it is on; until then this one must stay awake.");
+            }
+            if wait {
+                show_task(&usync_app::wait_for(&home, &id)?);
+            }
+            Ok(())
+        }
+        Command::Shift { copies } => {
+            use usync_jobs::shift;
+            usync_core::job::end_children_with_us()?;
+            if std::env::var_os(usync_jobs::claude::TOKEN).is_some() {
+                usync_core::job::protect_us(true)?;
+            }
+            let dir = std::env::current_dir()?;
+            // The words come from the other PC, so its language is the right one.
+            std::env::set_var("USYNC_LANG", shift::order(&dir)?.lang);
+            let ended = tokio::runtime::Runtime::new()?.block_on(shift::work(&dir, &copies, |line| println!("{line}")))?;
+            std::process::exit(i32::from(ended == shift::Ended::Failed))
+        }
         Command::Firewall => usync_app::tools::firewall(),
+        Command::Service { .. } => unreachable!("has no home of its own"),
+        Command::Fingerprint => {
+            println!("{}", home.identity()?.fingerprint());
+            Ok(())
+        }
         Command::Status => tokio::runtime::Runtime::new()?.block_on(status(&home)),
         Command::Run { auto, dir, get, command } => {
             usync_core::job::end_children_with_us()?;
@@ -109,6 +250,45 @@ pub fn main(window: bool) -> Result<()> {
             let code = tokio::runtime::Runtime::new()?.block_on(run_command(&home, auto, &dir, &get, &line))?;
             std::process::exit(code)
         }
+    }
+}
+
+fn service(home: Option<PathBuf>, what: ServiceCommand, id: &str) -> Result<()> {
+    use usync_service::{install, Part, Place};
+    let place = Place::new(id)?;
+    let part = match what {
+        ServiceCommand::Receiver => Part::Receiver,
+        ServiceCommand::Worker => Part::Worker,
+        ServiceCommand::Manager => Part::Manager,
+        ServiceCommand::Install { .. } | ServiceCommand::Remove => {
+            let home = Home::open(home)?;
+            let r = match what {
+                ServiceCommand::Install { no_wake } => install::install(&place, home.path(), !no_wake),
+                _ => install::remove(&place),
+            };
+            // The window that started this with administrator rights cannot see its output.
+            usync_app::tools::note_silent(&home, &r);
+            return r;
+        }
+    };
+    usync_service::run(part, place)
+}
+
+/// One task in a few lines, for people and for Claude Code.
+fn show_task(t: &Value) {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let (back, report) = (&t["shift"]["back"], &t["shift"]["back"]["report"]);
+    println!("{}: {} ({})", text(&t["state"]), text(&t["line"]), text(&t["dir"]));
+    if let Some(e) = t["error"].as_str() {
+        println!("  error: {e}");
+    }
+    for b in back["branches"].as_array().into_iter().flatten() {
+        println!("  branch: {}", text(b));
+    }
+    if let Some(said) = report["said"].as_str().filter(|s| !s.is_empty()) {
+        println!("  {}", said.replace('\n', "\n  "));
+    } else if t["ended"].is_null() && !text(&t["last"]).is_empty() {
+        println!("  last: {}", text(&t["last"]));
     }
 }
 
@@ -124,6 +304,7 @@ impl Screen for Terminal<'_> {
     fn note(&mut self, n: Note) {
         match n {
             Note::Sent { files, of, bytes } => eprintln!("usync: {} (sent {files} of {of} files, {:.1} MB)", self.0, bytes as f64 / 1e6),
+            Note::Held(files) => eprintln!("usync: not sent, because it looks like a password: {}. You can allow it for this project in the window of UltraSync.", files.join(", ")),
             Note::Kept { file, other } => eprintln!("usync: {file} was also changed here, saving the other version as {other}"),
             Note::Received(n) => eprintln!("usync: {n} changed files received"),
         }
@@ -132,7 +313,7 @@ impl Screen for Terminal<'_> {
 
 async fn run_command(home: &Home, auto: bool, dir: &Path, get: &[String], line: &str) -> Result<i32> {
     let there = |peer: Peer| async move {
-        let sent = run::prepare(dir, line, get).await?;
+        let sent = run::prepare(dir, line, get, home.config()?.may_send_secrets(dir)).await?;
         run::remote(Way::Direct(home), &peer, &sent, &mut Terminal(&peer.name)).await
     };
     if !auto {
@@ -210,6 +391,17 @@ async fn status(home: &Home) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn times_of_day_are_in_the_next_24_hours() {
+        for t in ["0:00", "6:30", "23:59"] {
+            let ahead = super::until(t).unwrap() - usync_core::clock::now_ms();
+            assert!(ahead <= 24 * 3600 * 1000 && ahead > 0, "{t}: {ahead}");
+        }
+        for bad in ["6", "24:00", "6:60", "x:y"] {
+            assert!(super::until(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn commands_are_joined_with_quotes_where_needed() {
         let line = |a: &[&str]| super::command_line(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());

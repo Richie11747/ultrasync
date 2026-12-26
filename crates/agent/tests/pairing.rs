@@ -9,7 +9,9 @@ async fn pc(name: &str) -> (Arc<Hub>, Pairing, SocketAddr, tempfile::TempDir) {
     let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let port = free();
     home.change_config(|c| (c.name, c.pair_port, c.port) = (name.into(), port, free())).unwrap();
-    (Hub::new(home).unwrap(), Pairing::default(), SocketAddr::from(([127, 0, 0, 1], port)), dir)
+    let hub = Hub::new(home).unwrap();
+    hub.start().unwrap();
+    (hub, Pairing::default(), SocketAddr::from(([127, 0, 0, 1], port)), dir)
 }
 
 async fn code(p: &Pairing) -> String {

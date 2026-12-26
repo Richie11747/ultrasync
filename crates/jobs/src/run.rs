@@ -3,33 +3,34 @@
 use crate::{
     project::{self, Entry, Files, Stamps},
     task,
+    worker::{shell, Event, Running, Work},
+    Wire,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::BTreeSet,
     fs,
     future::Future,
-    io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
 };
 use tokio::{
     fs::File,
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    process::Command,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
     task::JoinSet,
     time::{interval, timeout},
 };
 use usync_core::{
-    job::Group,
     protocol::{FileInfo, OpenKind, Reply, Run, HEARTBEAT, HEARTBEAT_LIMIT},
     sysinfo::SystemInfo,
     Home, Peer,
 };
-use usync_net::{client::Way, frame, Stream};
+use usync_net::{
+    client::Way,
+    frame::{self, copy},
+    Stream,
+};
 
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
 /// Files up to this size pass through memory instead of being streamed.
 const SMALL: u64 = 1 << 20;
 /// Files written at the same time. Virus scanners make each one slow.
@@ -41,16 +42,9 @@ fn info(path: &str, e: &Entry) -> FileInfo {
     FileInfo { path: path.into(), size: e.size, hash: e.hash.clone() }
 }
 
-fn shell(line: &str, dir: &Path) -> Command {
-    let mut c = Command::from(usync_core::job::command("cmd.exe"));
-    // With /s, cmd removes exactly the outer quotes and keeps the rest as typed.
-    c.args(["/d", "/s", "/c"]).raw_arg(format!("\"{line}\"")).current_dir(dir).kill_on_drop(true);
-    c
-}
-
 /// Waits for `work` while telling the client that we are alive. Fails if the
 /// client leaves, which ends the work.
-pub(crate) async fn busy<T>(s: &mut Stream, work: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn busy<T>(s: &mut dyn Wire, work: impl Future<Output = Result<T>>) -> Result<T> {
     let mut work = std::pin::pin!(work);
     let mut tick = interval(HEARTBEAT);
     loop {
@@ -66,25 +60,8 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + 
     tokio::task::spawn_blocking(f).await?
 }
 
-/// Copies exactly `bytes`, and fails when the other side stops moving.
-async fn copy(r: &mut (impl AsyncRead + Unpin), w: &mut (impl AsyncWrite + Unpin), mut bytes: u64) -> Result<()> {
-    let mut buf = vec![0; 256 * 1024];
-    while bytes > 0 {
-        let want = bytes.min(buf.len() as u64) as usize;
-        let step = async {
-            let n = r.read(&mut buf[..want]).await?;
-            ensure!(n > 0, "the transfer ended early");
-            w.write_all(&buf[..n]).await?;
-            Ok(n as u64)
-        };
-        bytes -= timeout(HEARTBEAT_LIMIT, step).await.context("the transfer stalled")??;
-    }
-    w.flush().await?;
-    Ok(())
-}
-
 /// Receives one file and puts it in place only when complete.
-async fn receive(s: &mut (impl AsyncRead + Unpin), to: &Path, size: u64) -> Result<()> {
+async fn receive(s: &mut (impl AsyncRead + Unpin + ?Sized), to: &Path, size: u64) -> Result<()> {
     let dir = to.parent().context("no folder")?;
     fs::create_dir_all(dir)?;
     let tmp = tempfile::Builder::new().prefix(".usync-").tempfile_in(dir)?;
@@ -93,35 +70,20 @@ async fn receive(s: &mut (impl AsyncRead + Unpin), to: &Path, size: u64) -> Resu
     Ok(())
 }
 
-/// Agent side.
-pub async fn serve(home: &Home, s: &mut Stream, run: Run) -> Result<()> {
-    let config = home.config()?;
-    ensure!(config.helper, "HELPER_OFF: {} does not work for other PCs, turn it on there in Settings", config.name);
-    ensure!(run.project.len() == 32 && run.project.bytes().all(|b| b.is_ascii_hexdigit()), "bad project id");
-    let base = home.path().join("workspaces").join(&run.project);
-    let root = base.join("files");
-    fs::create_dir_all(&root)?;
-    let lock = task::lock(&base)?;
-    task::ensure_collected(&base)?;
-    frame::write(s, &Reply::Ok).await?;
-
+/// Reads which files the client has.
+pub(crate) async fn read_list(s: &mut dyn Wire, root: &Path, count: u32) -> Result<Files> {
     let mut wanted = Files::new();
-    for _ in 0..run.files {
+    for _ in 0..count {
         let f: FileInfo = timeout(HEARTBEAT_LIMIT, frame::read(s)).await.context("the transfer stalled")??;
-        project::inside(&root, &f.path)?;
+        project::inside(root, &f.path)?;
         wanted.insert(f.path, Entry { size: f.size, hash: f.hash });
     }
-    // Remove what we once had from the project and what is gone there now.
-    let known_file = base.join("known.json");
-    let known: BTreeSet<String> = fs::read(&known_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    for old in known.iter().filter(|k| !wanted.contains_key(*k)) {
-        let _ = fs::remove_file(project::inside(&root, old)?);
-    }
-    // Written before the files arrive, so that an interruption loses nothing.
-    let all: BTreeSet<&String> = known.iter().chain(wanted.keys()).collect();
-    fs::write(&known_file, serde_json::to_vec(&all)?)?;
+    Ok(wanted)
+}
 
-    let (r, w) = (root.clone(), wanted.clone());
+/// Asks for the files that differ from those in `root`, and receives them.
+pub(crate) async fn fetch_missing(s: &mut dyn Wire, root: &Path, wanted: &Files) -> Result<()> {
+    let (r, w) = (root.to_path_buf(), wanted.clone());
     let need = busy(s, blocking(move || {
         let differs = |(name, e): (&String, &Entry)| {
             let p = r.join(name);
@@ -139,7 +101,7 @@ pub async fn serve(home: &Home, s: &mut Stream, run: Run) -> Result<()> {
     let mut writes = JoinSet::new();
     for i in need {
         let (name, e) = names[i as usize];
-        let to = project::inside(&root, name)?;
+        let to = project::inside(root, name)?;
         if e.size > SMALL {
             receive(s, &to, e.size).await?;
             continue;
@@ -159,15 +121,41 @@ pub async fn serve(home: &Home, s: &mut Stream, run: Run) -> Result<()> {
     while let Some(r) = writes.join_next().await {
         r??;
     }
+    Ok(())
+}
+
+/// Agent side.
+pub(crate) async fn serve(home: &Home, s: &mut dyn Wire, run: Run) -> Result<()> {
+    ensure!(run.project.len() == 32 && run.project.bytes().all(|b| b.is_ascii_hexdigit()), "bad project id");
+    ensure!(run.task.is_some() || !run.shift, "a shift goes on without the client");
+    let base = home.work()?.join(&run.project);
+    let root = base.join("files");
+    fs::create_dir_all(&root)?;
+    let lock = task::lock(&base)?;
+    task::ensure_collected(&base)?;
+    frame::write(s, &Reply::Ok).await?;
+
+    let wanted = read_list(s, &root, run.files).await?;
+    // Remove what we once had from the project and what is gone there now.
+    let known_file = base.join("known.json");
+    let known: BTreeSet<String> = fs::read(&known_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    for old in known.iter().filter(|k| !wanted.contains_key(*k)) {
+        let _ = fs::remove_file(project::inside(&root, old)?);
+    }
+    // Written before the files arrive, so that an interruption loses nothing.
+    let all: BTreeSet<&String> = known.iter().chain(wanted.keys()).collect();
+    fs::write(&known_file, serde_json::to_vec(&all)?)?;
+
+    fetch_missing(s, &root, &wanted).await?;
 
     let (r, w) = (root.clone(), wanted.clone());
     let stamps = busy(s, blocking(move || Ok(project::stamps(&r, &w)))).await?;
     if let Some(id) = run.task {
-        task::start(home, &base, lock, id, run.line, run.get, wanted, stamps)?;
+        task::start(home, &base, lock, id, run.line, run.shift, run.get, wanted, stamps)?;
         return frame::write(s, &Reply::Ok).await;
     }
     println!("running for a paired PC: {}", run.line);
-    let code = execute(s, &run.line, &root).await?;
+    let code = execute(home, s, run.line, &root).await?;
     println!("  ended with code {code}");
 
     send_back(s, &base, &wanted, stamps, &run.get, code).await
@@ -175,7 +163,7 @@ pub async fn serve(home: &Home, s: &mut Stream, run: Run) -> Result<()> {
 
 /// Sends the exit code and every file that differs from what was received.
 pub(crate) async fn send_back(
-    s: &mut Stream,
+    s: &mut dyn Wire,
     base: &Path,
     wanted: &Files,
     stamps: Stamps,
@@ -220,74 +208,15 @@ fn collect(root: &Path, path: &Path) -> Result<Files> {
     Ok(files)
 }
 
-/// A running command line with everything it starts.
-pub(crate) struct Running {
-    child: tokio::process::Child,
-    group: Option<Group>,
-    output: mpsc::Receiver<Vec<u8>>,
-}
-
-pub(crate) enum Event {
-    Output(Vec<u8>),
-    Ended(i32),
-}
-
-impl Running {
-    pub(crate) fn start(line: &str, dir: &Path) -> Result<Self> {
-        let (mut reader, writer) = std::io::pipe()?;
-        let child = {
-            let mut c = shell(line, dir);
-            c.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
-            c.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | usync_core::job::no_window());
-            c.spawn().context("starting cmd.exe")?
-            // Dropping the command closes our copies of the pipe's writing end.
-        };
-        // Holds everything the command starts, so nothing outlives it.
-        let group = Group::new()?;
-        if let Some(h) = child.raw_handle() {
-            // Fails only if the command has already ended.
-            let _ = group.add(h);
-        }
-        let (tx, output) = mpsc::channel::<Vec<u8>>(16);
-        std::thread::spawn(move || {
-            let mut buf = vec![0; 32 * 1024];
-            while let Ok(n @ 1..) = reader.read(&mut buf) {
-                if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Self { child, group: Some(group), output })
-    }
-
-    /// The next output or the end. This can be dropped and called again without losing anything.
-    pub(crate) async fn next(&mut self) -> Result<Event> {
-        loop {
-            tokio::select! {
-                biased;
-                out = self.output.recv() => return Ok(match out {
-                    Some(b) => Event::Output(b),
-                    None => Event::Ended(self.child.wait().await?.code().unwrap_or(1)),
-                }),
-                // Whatever the command left running would keep the output open.
-                r = self.child.wait(), if self.group.is_some() => {
-                    r?;
-                    self.group.take();
-                }
-            }
-        }
-    }
-}
-
-pub(crate) async fn send_output(s: &mut Stream, b: &[u8]) -> Result<()> {
+pub(crate) async fn send_output(s: &mut dyn Wire, b: &[u8]) -> Result<()> {
     frame::write(s, &Reply::Output { bytes: b.len() as u64 }).await?;
     s.write_all(b).await?;
     s.flush().await?;
     Ok(())
 }
 
-async fn execute(s: &mut Stream, line: &str, dir: &Path) -> Result<i32> {
-    let mut running = Running::start(line, dir)?;
+async fn execute(home: &Home, s: &mut dyn Wire, line: String, dir: &Path) -> Result<i32> {
+    let mut running = Running::start(home, Work::Line(line), dir)?;
     let mut tick = interval(HEARTBEAT);
     loop {
         tokio::select! {
@@ -315,11 +244,17 @@ impl std::fmt::Display for NotStarted {
 pub trait Screen: Send {
     fn output(&mut self, b: &[u8]) -> Result<()>;
     fn note(&mut self, n: Note);
+    /// Whether files that the command has changed there are put into the project.
+    fn keeps_files(&self) -> bool {
+        true
+    }
 }
 
 pub enum Note<'a> {
     /// The project is there. Only changed files had to be sent.
     Sent { files: usize, of: usize, bytes: u64 },
+    /// These files stayed here, because they look like passwords.
+    Held(&'a [String]),
     /// This file was also changed here, so both versions are kept.
     Kept { file: &'a str, other: &'a str },
     /// So many changed files came back.
@@ -334,19 +269,66 @@ pub struct Sent {
     line: String,
     files: Files,
     get: Vec<String>,
+    /// The folder is a packed shift, and the line its title.
+    #[serde(default)]
+    shift: bool,
+    /// Files that stay here, because they look like passwords.
+    #[serde(default)]
+    pub held: Vec<String>,
 }
 
-/// Reads the project.
-pub async fn prepare(root: &Path, line: &str, get: &[String]) -> Result<Sent> {
+/// What a project looked like the last time, so that the next look is quick.
+#[derive(Clone, Default)]
+pub struct Look {
+    files: Files,
+    stamps: Stamps,
+}
+
+impl Look {
+    /// Reads what has changed since then. Blocking.
+    pub fn again(&self, root: &Path) -> Result<Self> {
+        ensure!(root.is_dir(), "FOLDER_GONE: {} is not a folder", root.display());
+        let (files, stamps) = project::look(root, &self.files, &self.stamps)?;
+        Ok(Self { files, stamps })
+    }
+
+    /// Different whenever any file is.
+    pub fn key(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        for (name, e) in &self.files {
+            h.update(format!("{name}\n{}\n", e.hash).as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    /// The content of one file, as a hash.
+    pub fn hash(&self, file: &str) -> Option<&str> {
+        self.files.get(file).map(|e| e.hash.as_str())
+    }
+
+    /// A command for the project as it is now. `secrets` tells whether files that
+    /// look like passwords may leave this PC.
+    pub fn sent(&self, root: &Path, line: &str, secrets: bool) -> Sent {
+        let (held, files): (Files, Files) = self.files.clone().into_iter().partition(|(f, _)| !secrets && project::secret(f));
+        Sent { root: root.into(), line: line.into(), files, get: vec![], shift: false, held: held.into_keys().collect() }
+    }
+}
+
+/// Reads the project. See [`Look::sent`] for `secrets`.
+pub async fn prepare(root: &Path, line: &str, get: &[String], secrets: bool) -> Result<Sent> {
     let root = std::path::absolute(root)?;
-    ensure!(root.is_dir(), "FOLDER_GONE: {} is not a folder", root.display());
     let get: Vec<String> = get.iter().map(|g| g.replace('\\', "/").trim_end_matches('/').to_string()).collect();
     for g in &get {
         project::inside(&root, g)?;
     }
     let r = root.clone();
-    let files = blocking(move || project::scan(&r)).await?;
-    Ok(Sent { root, line: line.into(), files, get })
+    let look = blocking(move || Look::default().again(&r)).await?;
+    Ok(Sent { get, ..look.sent(&root, line, secrets) })
+}
+
+/// The same for a folder that [`crate::shift::pack`] has filled.
+pub async fn prepare_shift(parcel: &Path, title: &str) -> Result<Sent> {
+    Ok(Sent { shift: true, ..prepare(parcel, title, &[], true).await? })
 }
 
 /// Runs a command that ends with us. Returns its exit code.
@@ -363,7 +345,7 @@ pub async fn start(way: Way<'_>, peer: &Peer, sent: &Sent, id: &str, screen: &mu
 }
 
 async fn send(way: Way<'_>, peer: &Peer, sent: &Sent, task: Option<String>, screen: &mut impl Screen) -> Result<Stream> {
-    let Sent { root, line, files, get } = sent;
+    let Sent { root, line, files, get, shift, held } = sent;
     let mut id = blake3::Hasher::new();
     id.update(way.home().identity()?.fingerprint().to_string().as_bytes());
     id.update(root.to_string_lossy().to_lowercase().as_bytes());
@@ -373,22 +355,36 @@ async fn send(way: Way<'_>, peer: &Peer, sent: &Sent, task: Option<String>, scre
         files: files.len() as u32,
         get: get.clone(),
         task,
+        shift: *shift,
     };
     let (mut s, _) = way.open(peer, OpenKind::Run(run)).await.context(NotStarted)?;
+    let begin = |need: usize, bytes| {
+        screen.note(Note::Sent { files: need, of: files.len(), bytes });
+        if !held.is_empty() {
+            screen.note(Note::Held(held));
+        }
+    };
+    send_files(&mut s, root, files, begin, |_| {}).await?;
+    Ok(s)
+}
+
+/// Lists files of `root` and sends those that the server asks for. `begin` gets
+/// their number and size, `progress` the bytes sent so far.
+pub(crate) async fn send_files(s: &mut Stream, root: &Path, files: &Files, begin: impl FnOnce(usize, u64), mut progress: impl FnMut(u64)) -> Result<()> {
     for (name, e) in files {
-        frame::write(&mut s, &info(name, e)).await?;
+        frame::write(s, &info(name, e)).await?;
     }
     let names: Vec<_> = files.iter().collect();
     let mut need = vec![];
     loop {
-        match next(&mut s).await? {
+        match next(s).await? {
             Reply::Need(part) if part.is_empty() => break,
             Reply::Need(part) => need.extend(part),
             _ => bail!("unexpected reply"),
         }
     }
     let total: u64 = need.iter().filter_map(|i| names.get(*i as usize)).map(|(_, e)| e.size).sum();
-    screen.note(Note::Sent { files: need.len(), of: files.len(), bytes: total });
+    begin(need.len(), total);
     // Small files are read ahead, because opening one often takes longer than
     // sending it.
     let mut queue = Vec::with_capacity(need.len());
@@ -405,6 +401,7 @@ async fn send(way: Way<'_>, peer: &Peer, sent: &Sent, task: Option<String>, scre
             }
         }
     });
+    let mut done = 0;
     while let Some((path, size, small)) = ready.recv().await {
         let changed = || format!("{} was changed during the transfer, try again", path.display());
         match small.with_context(|| format!("reading {}", path.display()))? {
@@ -415,12 +412,14 @@ async fn send(way: Way<'_>, peer: &Peer, sent: &Sent, task: Option<String>, scre
             None => {
                 let mut f = File::open(&path).await?;
                 ensure!(f.metadata().await?.len() == size, changed());
-                copy(&mut f, &mut s, size).await?;
+                copy(&mut f, s, size).await?;
             }
         }
+        done += size;
+        progress(done);
     }
     s.flush().await?;
-    Ok(s)
+    Ok(())
 }
 
 pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, screen: &mut impl Screen) -> Result<i32> {
@@ -436,6 +435,10 @@ pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, screen: &mut impl 
                 screen.output(&buf)?;
             }
             Reply::Exit { code: c } => code = Some(c),
+            Reply::File(f) if !screen.keeps_files() => {
+                copy(s, &mut tokio::io::sink(), f.size).await?;
+                received += 1;
+            }
             Reply::File(f) => {
                 let asked = get.iter().any(|g| f.path == *g || f.path.starts_with(&format!("{g}/")));
                 let to = place(root, &f, files.get(&f.path), asked, screen)?;
@@ -469,7 +472,7 @@ fn place(root: &Path, f: &FileInfo, sent: Option<&Entry>, asked: bool, screen: &
     Ok(to.with_file_name(name))
 }
 
-async fn next(s: &mut Stream) -> Result<Reply> {
+pub(crate) async fn next(s: &mut Stream) -> Result<Reply> {
     loop {
         let reply = timeout(HEARTBEAT_LIMIT, frame::read::<Reply>(s))
             .await

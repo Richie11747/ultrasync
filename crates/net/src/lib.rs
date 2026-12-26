@@ -4,7 +4,9 @@ pub mod discovery;
 pub mod frame;
 pub mod links;
 pub mod pairing;
+pub mod pipe;
 pub mod probe;
+pub mod sign;
 pub mod tls;
 
 /// An encrypted connection, whichever side started it.

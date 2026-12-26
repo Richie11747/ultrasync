@@ -10,7 +10,10 @@ use windows_sys::{
     core::GUID,
     Win32::{
         System::Com::CoTaskMemFree,
-        UI::Shell::{FOLDERID_Downloads, FOLDERID_Profile, FOLDERID_SendTo, FOLDERID_Startup, SHGetKnownFolderPath},
+        UI::Shell::{
+            FOLDERID_Downloads, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_SendTo, FOLDERID_Startup, FOLDERID_Windows,
+            SHGetKnownFolderPath,
+        },
     },
 };
 
@@ -66,6 +69,19 @@ pub fn startup() -> Option<PathBuf> {
     known(&FOLDERID_Startup)
 }
 
+// Asked from Windows, because anyone can change the variables of their own programs.
+pub fn program_files() -> Option<PathBuf> {
+    known(&FOLDERID_ProgramFiles)
+}
+
+pub fn program_data() -> Option<PathBuf> {
+    known(&FOLDERID_ProgramData)
+}
+
+pub fn windows() -> Option<PathBuf> {
+    known(&FOLDERID_Windows)
+}
+
 /// What Explorer offers under "Send to".
 pub fn send_to() -> Option<PathBuf> {
     known(&FOLDERID_SendTo)
@@ -87,7 +103,7 @@ mod tests {
 
     #[test]
     fn known_folders_exist() {
-        for p in [downloads(), profile(), startup(), send_to()] {
+        for p in [downloads(), profile(), startup(), send_to(), program_files(), program_data(), windows()] {
             assert!(p.unwrap().is_absolute());
         }
     }

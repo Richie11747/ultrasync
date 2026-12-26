@@ -1,10 +1,11 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use usync_core::protocol::MAX_FRAME;
+use tokio::time::timeout;
+use usync_core::protocol::{HEARTBEAT_LIMIT, MAX_FRAME};
 
 /// Writes one length-prefixed JSON message.
-pub async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), msg: &T) -> Result<()> {
+pub async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin + ?Sized), msg: &T) -> Result<()> {
     let body = serde_json::to_vec(msg)?;
     ensure!(body.len() <= MAX_FRAME as usize, "message too large");
     let mut buf = (body.len() as u32).to_be_bytes().to_vec();
@@ -14,12 +15,29 @@ pub async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), msg: &T) -> 
     Ok(())
 }
 
-pub async fn read<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin)) -> Result<T> {
+pub async fn read<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<T> {
     let len = r.read_u32().await?;
     ensure!(len <= MAX_FRAME, "peer sent a message of {len} bytes, limit is {MAX_FRAME}");
     let mut body = vec![0; len as usize];
     r.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
+}
+
+/// Copies exactly `bytes`, and fails when the other side stops moving.
+pub async fn copy(r: &mut (impl AsyncRead + Unpin + ?Sized), w: &mut (impl AsyncWrite + Unpin + ?Sized), mut bytes: u64) -> Result<()> {
+    let mut buf = vec![0; 256 * 1024];
+    while bytes > 0 {
+        let want = bytes.min(buf.len() as u64) as usize;
+        let step = async {
+            let n = r.read(&mut buf[..want]).await?;
+            ensure!(n > 0, "the transfer ended early");
+            w.write_all(&buf[..n]).await?;
+            Ok(n as u64)
+        };
+        bytes -= timeout(HEARTBEAT_LIMIT, step).await.context("the transfer stalled")??;
+    }
+    w.flush().await?;
+    Ok(())
 }
 
 #[cfg(test)]

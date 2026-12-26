@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
 pub const MAX_FRAME: u32 = 64 * 1024;
@@ -46,6 +46,8 @@ pub enum OpenKind {
     Result { task: String },
     /// End a background task, or drop the result of a finished one.
     Cancel { task: String },
+    /// Ask a shift to stop its work and pack what it has.
+    Finish { task: String },
     /// Stays open while both programs run. Both sides send [`Note`] frames.
     Link,
     /// Answers [`Note::Reverse`]. After `Ok` the roles swap: the server sends
@@ -61,6 +63,23 @@ pub enum OpenKind {
     Files { name: String, count: u32, bytes: u64 },
     /// Needs the same permission as running commands.
     Power(Power),
+    /// The login for Claude Code there. Empty removes it. Needs the same permission.
+    Token { token: String },
+    /// A program for a silent PC, for example Node. Goes on like `Run` until the
+    /// files are there, and then comes another `Ok`.
+    Tool { key: String, files: u32 },
+    /// A new version for a silent PC. After `Ok` the client sends the program,
+    /// and then comes another `Ok`. Understood also when the versions of the
+    /// protocol differ, because it is the way out of that. So it must not change.
+    Update { signed: Signed, bytes: u64 },
+}
+
+/// A program with the signature of the PC that sends it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Signed {
+    pub version: String,
+    pub certificate: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +117,15 @@ pub struct Stats {
     pub clipboard: bool,
     /// Addresses of the network cards, for waking this PC up.
     pub macs: Vec<[u8; 6]>,
+    /// Nobody uses this PC. It works, sleeps and wakes up as its owner needs.
+    #[serde(default)]
+    pub silent: bool,
+    /// There is a login for Claude Code.
+    #[serde(default)]
+    pub claude: bool,
+    /// Programs that a silent PC has got, see `OpenKind::Tool`.
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +182,8 @@ pub struct TaskInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum TaskState {
+    /// Another task has its turn.
+    Queued,
     Running,
     Finished { code: i32 },
     /// The agent or the PC was stopped while the task ran.
@@ -169,8 +199,11 @@ pub struct Run {
     /// Files or folders to send back even if they are ignored.
     pub get: Vec<String>,
     /// Number for a task that goes on without the client. The answer is then
-    /// `Ok` once the files are there and it runs.
+    /// `Ok` once the files are there and it runs or waits for its turn.
     pub task: Option<String>,
+    /// The files are a packed shift of Claude Code instead of a project, and
+    /// `line` is only its title.
+    pub shift: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,7 +1,15 @@
 use anyhow::{ensure, Result};
-use std::{io::Error, mem::size_of, ptr::null};
+use std::{
+    io::Error,
+    mem::size_of,
+    ptr::{null, null_mut},
+};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{CloseHandle, LocalFree, HANDLE},
+    Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
+    },
     System::{
         Console::GetConsoleWindow,
         JobObjects::*,
@@ -36,12 +44,36 @@ pub fn no_window() -> u32 {
 /// Makes Windows end all our child processes when this process ends for any
 /// reason, including a crash.
 pub fn end_children_with_us() -> Result<()> {
-    let group = Group::with(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+    let group = Group::with(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK, 0, 0)?;
     // SAFETY: the pseudo handle of this process is always valid.
     group.add(unsafe { GetCurrentProcess() })?;
     // Left open on purpose: Windows closes it when we exit, which ends the job.
     std::mem::forget(group);
     Ok(())
+}
+
+/// Other programs, even of the same account, may no longer look into a process
+/// or change it. Used where a login is in its memory. `end` tells whether they
+/// may still end it.
+pub fn protect(process: HANDLE, end: bool) -> Result<()> {
+    // Windows itself may do anything, the owner may only ask whether it runs.
+    let rights = if end { "0x101001" } else { "0x101000" };
+    let text: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;{rights};;;OW)").encode_utf16().chain([0]).collect();
+    let mut descriptor = null_mut();
+    // SAFETY: Windows allocates the descriptor, which we free after use.
+    unsafe {
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) != 0
+            && SetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION, descriptor) != 0;
+        let e = Error::last_os_error();
+        LocalFree(descriptor.cast());
+        ensure!(ok, "protecting the process: {e}");
+    }
+    Ok(())
+}
+
+pub fn protect_us(end: bool) -> Result<()> {
+    // SAFETY: the pseudo handle of this process is always valid.
+    protect(unsafe { GetCurrentProcess() }, end)
 }
 
 /// A set of processes, with everything they start, that ends when dropped.
@@ -53,10 +85,17 @@ unsafe impl Sync for Group {}
 
 impl Group {
     pub fn new() -> Result<Self> {
-        Self::with(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        Self::with(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0, 0)
     }
 
-    fn with(flags: JOB_OBJECT_LIMIT) -> Result<Self> {
+    /// Cannot take more memory than this together, nor start endless processes.
+    /// A command that wants more fails, and the PC stays usable.
+    pub fn limited(memory: usize, processes: u32) -> Result<Self> {
+        let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        Self::with(flags, memory, processes)
+    }
+
+    fn with(flags: JOB_OBJECT_LIMIT, memory: usize, processes: u32) -> Result<Self> {
         // SAFETY: plain Win32 calls with valid arguments.
         unsafe {
             let job = CreateJobObjectW(null(), null());
@@ -64,6 +103,8 @@ impl Group {
             let group = Self(job);
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             info.BasicLimitInformation.LimitFlags = flags;
+            info.BasicLimitInformation.ActiveProcessLimit = processes;
+            info.JobMemoryLimit = memory;
             let ok = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -98,4 +139,53 @@ pub fn stay_awake_while(wanted: impl Fn() -> bool + Send + 'static) {
         unsafe { SetThreadExecutionState(flags) };
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        os::windows::io::AsRawHandle,
+        process::Stdio,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ};
+
+    #[test]
+    fn nobody_looks_into_a_protected_process() {
+        let mut c = command("cmd.exe").args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
+        // SAFETY: every handle is checked and closed.
+        let may = |what| unsafe {
+            let h = OpenProcess(what, 0, c.id());
+            !h.is_null() && CloseHandle(h) != 0
+        };
+        assert!(may(PROCESS_VM_READ));
+        protect(c.as_raw_handle(), true).unwrap();
+        // An administrator who debugs programs could still do it.
+        assert!(!may(PROCESS_VM_READ) && may(PROCESS_QUERY_LIMITED_INFORMATION) && may(PROCESS_TERMINATE));
+        protect(c.as_raw_handle(), false).unwrap();
+        assert!(!may(PROCESS_VM_READ) && may(PROCESS_QUERY_LIMITED_INFORMATION) && !may(PROCESS_TERMINATE));
+        // We have started it and still hold it.
+        c.kill().unwrap();
+    }
+
+    #[test]
+    fn a_group_cannot_take_more_memory_than_allowed() {
+        const ASK: &str = "USYNC_TEST_MEMORY";
+        if std::env::var_os(ASK).is_some() {
+            // Begins only once it is in the group.
+            let _ = std::io::stdin().read(&mut [0]);
+            let mut much = Vec::<u8>::new();
+            let got = std::hint::black_box(&mut much).try_reserve_exact(300 << 20).is_ok();
+            std::process::exit(if got { 0 } else { 7 });
+        }
+        for (limit, code) in [(100 << 20, 7), (1 << 30, 0)] {
+            let me = ["job::tests::a_group_cannot_take_more_memory_than_allowed", "--exact"];
+            let mut c = command(std::env::current_exe().unwrap()).args(me).env(ASK, "1").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+            let group = Group::limited(limit, 10).unwrap();
+            group.add(c.as_raw_handle()).unwrap();
+            c.stdin.take().unwrap().write_all(b"x").unwrap();
+            assert_eq!(c.wait().unwrap().code(), Some(code), "limit {limit}");
+        }
+    }
 }

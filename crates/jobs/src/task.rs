@@ -1,8 +1,12 @@
-//! Commands that go on without the client. Each project has at most one, whose
-//! result waits in the project's workspace until it is fetched or dropped.
+//! Commands and shifts that go on without the client, one after the other. Each
+//! project has at most one, whose result waits in the project's workspace until
+//! it is fetched or dropped. After a restart, those that can go on do so.
 use crate::{
     project::{Files, Stamps},
-    run::{busy, receive_back, send_back, send_output, Event, Running, Screen, Sent},
+    run::{busy, receive_back, send_back, send_output, Screen, Sent},
+    shift,
+    worker::{Event, Running, Work},
+    Wire,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,17 +20,21 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::Notify,
-    time::timeout,
+    sync::{Notify, Semaphore},
+    time::{sleep, timeout},
 };
 use usync_core::{
     protocol::{OpenKind, Reply, TaskInfo, TaskState, HEARTBEAT_LIMIT},
     Home, Peer,
 };
-use usync_net::{client::Way, frame, Stream};
+use usync_net::{client::Way, frame};
 
 /// A command that prints without end must not fill the disk.
 const MAX_LOG: u64 = 50_000_000;
+/// Nothing useful takes longer, and the ones after it want their turn.
+const MAX_TIME: Duration = Duration::from_secs(24 * 3600);
+/// Copies of git projects for shifts, inside the folder with the workspaces.
+const COPIES: &str = "c";
 
 #[derive(Serialize, Deserialize)]
 struct Task {
@@ -35,8 +43,18 @@ struct Task {
     get: Vec<String>,
     files: Files,
     stamps: Stamps,
+    /// When it came.
     started: u64,
+    /// It had its turn. Tasks of older versions all had.
+    #[serde(default = "yes")]
+    begun: bool,
+    #[serde(default)]
+    shift: bool,
     code: Option<i32>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Tasks of this process, to end them on request.
@@ -44,6 +62,12 @@ static RUNNING: LazyLock<Mutex<HashMap<String, Arc<Notify>>>> = LazyLock::new(De
 
 fn running(id: &str) -> Option<Arc<Notify>> {
     RUNNING.lock().unwrap().get(id).cloned()
+}
+
+/// Who may run now on this PC. The one who asks first gets it first.
+fn turns(home: &Home) -> Arc<Semaphore> {
+    static TURNS: LazyLock<Mutex<HashMap<PathBuf, Arc<Semaphore>>>> = LazyLock::new(Default::default);
+    TURNS.lock().unwrap().entry(home.path().into()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
 }
 
 fn now() -> u64 {
@@ -81,47 +105,55 @@ pub(crate) fn ensure_collected(base: &Path) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start(home: &Home, base: &Path, lock: fs::File, id: String, line: String, get: Vec<String>, files: Files, stamps: Stamps) -> Result<()> {
+pub(crate) fn start(home: &Home, base: &Path, lock: fs::File, id: String, line: String, shift: bool, get: Vec<String>, files: Files, stamps: Stamps) -> Result<()> {
     ensure!(id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && find(home, &id).is_err(), "bad task number");
-    let mut task = Task { id: id.clone(), line, get, files, stamps, started: now(), code: None };
-    let mut log = fs::File::create(base.join("task.log"))?;
-    let mut command = Running::start(&task.line, &base.join("files"))?;
+    let task = Task { id, line, get, files, stamps, started: now(), begun: false, shift, code: None };
+    fs::File::create(base.join("task.log"))?;
     save(base, &task)?;
+    begin(home.clone(), base.to_path_buf(), lock, task);
+    Ok(())
+}
+
+/// Goes on with the tasks that a restart has interrupted: those that waited for
+/// their turn, and shifts, which know what they have done. A command could do
+/// harm when run twice, so it stays interrupted.
+pub fn resume(home: &Home) -> Result<()> {
+    let mut old = all(home)?;
+    old.reverse();
+    for (base, task) in old {
+        if task.code.is_none() && (task.shift || !task.begun) && running(&task.id).is_none() {
+            begin(home.clone(), base.clone(), lock(&base)?, task);
+        }
+    }
+    Ok(())
+}
+
+/// Waits for its turn and runs to the end.
+fn begin(home: Home, base: PathBuf, lock: fs::File, mut task: Task) {
     let stop = Arc::new(Notify::new());
-    RUNNING.lock().unwrap().insert(id.clone(), stop.clone());
-    println!("task {id} started: {}", task.line);
-    let base = base.to_path_buf();
+    RUNNING.lock().unwrap().insert(task.id.clone(), stop.clone());
+    println!("task {} came: {}", task.id, task.line);
     tokio::spawn(async move {
-        let mut written = 0;
-        let code = loop {
-            tokio::select! {
-                e = command.next() => match e {
-                    Ok(Event::Output(b)) if written < MAX_LOG => {
-                        written += b.len() as u64;
-                        let _ = log.write_all(&b);
-                        if written >= MAX_LOG {
-                            let _ = log.write_all(b"\n[usync: too much output, the rest is left out]\n");
-                        }
-                    }
-                    Ok(Event::Output(_)) => {}
-                    Ok(Event::Ended(code)) => break Some(code),
-                    Err(e) => {
-                        eprintln!("task {}: {e:#}", task.id);
-                        break Some(1);
-                    }
-                },
-                _ = stop.notified() => break None,
-            }
+        let work = async {
+            let _turn = turns(&home).acquire_owned().await?;
+            task.begun = true;
+            save(&base, &task)?;
+            run(&home, &base, &task).await
         };
-        // Ends what is still running before the result can be seen.
-        drop(command);
-        drop(log);
+        let code = tokio::select! {
+            r = work => Some(r.unwrap_or_else(|e| {
+                eprintln!("task {}: {e:#}", task.id);
+                let _ = log(&base).and_then(|mut l| Ok(writeln!(l, "[usync: {e:#}]")?));
+                1
+            })),
+            _ = stop.notified() => None,
+        };
         let saved = match code {
             Some(_) => {
                 task.code = code;
                 save(&base, &task)
             }
-            None => forget(&base),
+            None => forget(&base, &task),
         };
         if let Err(e) = saved {
             eprintln!("task {}: {e:#}", task.id);
@@ -130,18 +162,51 @@ pub(crate) fn start(home: &Home, base: &Path, lock: fs::File, id: String, line: 
         drop(lock);
         RUNNING.lock().unwrap().remove(&task.id);
     });
-    Ok(())
 }
 
-fn forget(base: &Path) -> Result<()> {
+fn log(base: &Path) -> Result<fs::File> {
+    Ok(fs::File::options().create(true).append(true).open(base.join("task.log"))?)
+}
+
+async fn run(home: &Home, base: &Path, task: &Task) -> Result<i32> {
+    let mut log = log(base)?;
+    let mut written = log.metadata()?.len();
+    let work = if task.shift { Work::Shift { copies: home.work()?.join(COPIES) } } else { Work::Line(task.line.clone()) };
+    let mut command = Running::start(home, work, &base.join("files"))?;
+    let read = async {
+        loop {
+            match command.next().await? {
+                Event::Output(b) if written < MAX_LOG => {
+                    written += b.len() as u64;
+                    log.write_all(&b)?;
+                    if written >= MAX_LOG {
+                        log.write_all(b"\n[usync: too much output, the rest is left out]\n")?;
+                    }
+                }
+                Event::Output(_) => {}
+                Event::Ended(code) => return Ok(code),
+            }
+        }
+    };
+    tokio::select! {
+        r = read => r,
+        _ = sleep(MAX_TIME) => bail!("it ran for a whole day and was ended"),
+    }
+}
+
+fn forget(base: &Path, task: &Task) -> Result<()> {
     fs::remove_file(base.join("task.json"))?;
     let _ = fs::remove_file(base.join("task.log"));
+    if task.shift {
+        // It holds the project and the session, and is never used again.
+        let _ = fs::remove_dir_all(base.join("files"));
+    }
     Ok(())
 }
 
 /// All tasks with their workspaces, newest first.
 fn all(home: &Home) -> Result<Vec<(PathBuf, Task)>> {
-    let dir = home.path().join("workspaces");
+    let dir = home.work()?;
     let mut tasks = vec![];
     if dir.exists() {
         for e in fs::read_dir(dir)? {
@@ -162,12 +227,12 @@ fn find(home: &Home, id: &str) -> Result<(PathBuf, Task)> {
 fn state(t: &Task) -> TaskState {
     match t.code {
         Some(code) => TaskState::Finished { code },
-        None if running(&t.id).is_some() => TaskState::Running,
+        None if running(&t.id).is_some() => if t.begun { TaskState::Running } else { TaskState::Queued },
         None => TaskState::Interrupted,
     }
 }
 
-pub fn list(home: &Home) -> Result<Vec<TaskInfo>> {
+pub(crate) fn list(home: &Home) -> Result<Vec<TaskInfo>> {
     // The limits keep the list below the size of one message.
     let info = |(_, t): (PathBuf, Task)| TaskInfo {
         state: state(&t),
@@ -178,7 +243,7 @@ pub fn list(home: &Home) -> Result<Vec<TaskInfo>> {
     Ok(all(home)?.into_iter().take(50).map(info).collect())
 }
 
-pub async fn cancel(home: &Home, id: &str) -> Result<()> {
+pub(crate) async fn cancel(home: &Home, id: &str) -> Result<()> {
     let (base, _) = find(home, id)?;
     if let Some(stop) = running(id) {
         stop.notify_one();
@@ -191,14 +256,21 @@ pub async fn cancel(home: &Home, id: &str) -> Result<()> {
     }
     let _lock = lock(&base)?;
     // It may have ended by itself just before.
-    if load(&base)?.is_some_and(|t| t.id == id) {
-        forget(&base)?;
+    if let Some(t) = load(&base)?.filter(|t| t.id == id) {
+        forget(&base, &t)?;
     }
     Ok(())
 }
 
+/// Lets a shift pack what it has and end.
+pub(crate) fn finish(home: &Home, id: &str) -> Result<()> {
+    let (base, task) = find(home, id)?;
+    ensure!(task.shift, "only a shift can end early with a result");
+    shift::stop(&base.join("files"))
+}
+
 /// Agent side of fetching: output from the start, live until the end, then files.
-pub async fn result(home: &Home, s: &mut Stream, id: &str) -> Result<()> {
+pub(crate) async fn result(home: &Home, s: &mut dyn Wire, id: &str) -> Result<()> {
     let (base, _) = find(home, id)?;
     frame::write(s, &Reply::Ok).await?;
     let mut log = fs::File::open(base.join("task.log"))?;
@@ -225,10 +297,10 @@ pub async fn result(home: &Home, s: &mut Stream, id: &str) -> Result<()> {
     if task.code.is_none() {
         send_output(s, b"\n[usync: interrupted, because usync or the PC was stopped]\n").await?;
     }
-    send_back(s, &base, &task.files, task.stamps, &task.get, task.code.unwrap_or(1)).await?;
+    send_back(s, &base, &task.files, task.stamps.clone(), &task.get, task.code.unwrap_or(1)).await?;
     // Only now is the result safe on the other PC.
     timeout(HEARTBEAT_LIMIT * 5, s.read_u8()).await.context("the result was not confirmed")??;
-    forget(&base)?;
+    forget(&base, &task)?;
     println!("task {id} was fetched");
     Ok(())
 }
@@ -260,4 +332,9 @@ pub async fn fetch(way: Way<'_>, peer: &Peer, id: &str, sent: &Sent, screen: &mu
 /// Ends a task, or drops the result of a finished one.
 pub async fn cancel_there(way: Way<'_>, peer: &Peer, id: &str) -> Result<()> {
     way.open(peer, OpenKind::Cancel { task: id.into() }).await.map(drop)
+}
+
+/// Asks a shift to pack what it has and end. Its result comes as usual.
+pub async fn finish_there(way: Way<'_>, peer: &Peer, id: &str) -> Result<()> {
+    way.open(peer, OpenKind::Finish { task: id.into() }).await.map(drop)
 }

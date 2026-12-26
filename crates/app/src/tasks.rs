@@ -1,6 +1,7 @@
 //! Commands on the other PC. A task belongs to that PC, so it goes on when this
 //! one sleeps, restarts or closes UltraSync. Here we only remember it, follow
 //! its output, and bring back the result as soon as the other PC is reachable.
+use crate::care::Care;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,7 +23,8 @@ use usync_core::{
 };
 use usync_jobs::{
     run::{self, Note, Screen, Sent},
-    task,
+    shift::{self, Back, Request},
+    snapshot, task,
 };
 use usync_net::client::Way;
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
@@ -34,7 +36,7 @@ const HISTORY: usize = 20;
 /// Commands offered to be run again.
 const RECENT: usize = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     /// Until the other PC is reachable.
@@ -55,12 +57,30 @@ struct Saved {
     created: u64,
     /// The project as it was sent the last time.
     sent: Option<Sent>,
-    /// The other PC has confirmed that it runs.
+    /// The other PC has confirmed that it has it.
     started: bool,
     stopped: bool,
+    /// Work for Claude Code instead of a command.
+    #[serde(default)]
+    shift: Option<Request>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// A shift, as people see it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Shift {
+    request: Request,
+    /// Claude has said or done something there.
+    answers: bool,
+    /// It was asked to end and send what it has.
+    ending: bool,
+    back: Option<Back>,
+    /// The commit from which the work went on.
+    start: String,
+    /// The changes are already in the project.
+    adopted: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct View {
     id: String,
     line: String,
@@ -74,6 +94,12 @@ pub struct View {
     created: u64,
     ended: Option<u64>,
     last: String,
+    /// The other PC has it, so this one may go to sleep.
+    handed: bool,
+    /// Files that stayed here, because they look like passwords.
+    #[serde(default)]
+    left_out: Vec<String>,
+    shift: Option<Shift>,
 }
 
 struct Task {
@@ -84,6 +110,23 @@ struct Task {
 }
 
 impl Task {
+    /// One from an earlier start of the program.
+    fn finished(view: View) -> Self {
+        let saved = Saved {
+            id: view.id.clone(),
+            // Nothing asks the other PC about it any more.
+            peer: Fingerprint::of(&[]),
+            dir: view.dir.clone(),
+            line: view.line.clone(),
+            created: view.created,
+            sent: None,
+            started: true,
+            stopped: false,
+            shift: None,
+        };
+        Self { saved, view, lines: VecDeque::new(), changed: Default::default() }
+    }
+
     fn add(&mut self, line: String) {
         if self.lines.len() >= MAX_LINES {
             self.lines.pop_front();
@@ -94,12 +137,24 @@ impl Task {
 
 pub struct Tasks {
     hub: Arc<Hub>,
+    care: Arc<Care>,
     list: Mutex<Vec<Task>>,
 }
 
 enum End {
     Code(i32),
     Stopped,
+}
+
+/// The result of a shift is here, and the other PC may have forgotten it.
+const FETCHED: &str = "fetched";
+/// A finished shift.
+const DONE: &str = "done.json";
+
+fn new_id() -> Result<String> {
+    let mut id = [0; 8];
+    getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    Ok(id.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 impl State {
@@ -120,7 +175,7 @@ fn decode(b: &[u8]) -> String {
 }
 
 /// Removes colors and other terminal commands.
-fn plain(s: &str) -> String {
+pub(crate) fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -204,6 +259,10 @@ impl Screen for Output<'_> {
     fn note(&mut self, n: Note) {
         let text = match n {
             Note::Sent { of, .. } => format!("{}: {of}", t("Files of the project", "Súbory projektu")),
+            Note::Held(files) => {
+                self.tasks.with(self.id, |t| t.view.left_out = files.to_vec());
+                format!("{}: {}", t("Not sent, because it looks like a password", "Neposlalo sa, lebo to vyzerá ako heslo"), files.join(", "))
+            }
             Note::Kept { file, other } => format!("{file}: {} {other}", t("changed here too, the other version is", "zmenený aj tu, druhá verzia je")),
             Note::Received(n) => format!("{}: {n}", t("Changed files that came back", "Zmenené súbory, ktoré sa vrátili")),
         };
@@ -214,20 +273,33 @@ impl Screen for Output<'_> {
 }
 
 impl Tasks {
+    pub fn new(hub: Arc<Hub>, care: Arc<Care>) -> Arc<Self> {
+        Arc::new(Self { hub, care, list: Default::default() })
+    }
+
     /// Continues with the tasks from the last time. Must be called inside the
     /// tokio runtime.
-    pub fn new(hub: Arc<Hub>) -> Arc<Self> {
-        let me = Arc::new(Self { hub, list: Default::default() });
-        let mut old: Vec<Saved> = std::fs::read_dir(me.folder())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| read_json(&e.path()).inspect_err(|e| eprintln!("task: {e:#}")).ok()?)
-            .collect();
+    pub fn resume(self: &Arc<Self>) {
+        let me = self;
+        fn all<T: serde::de::DeserializeOwned>(files: impl Iterator<Item = PathBuf>) -> Vec<T> {
+            files.filter_map(|f| read_json(&f).inspect_err(|e| eprintln!("task: {e:#}")).ok()?).collect()
+        }
+        let inside = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+        let mut done: Vec<View> = all(inside(me.shifts()).map(|d| d.join(DONE)));
+        done.sort_by_key(|v| v.created);
+        me.list.lock().unwrap().extend(done.into_iter().map(Task::finished));
+        let mut old: Vec<Saved> = all(inside(me.folder()).filter(|f| f.extension().is_some_and(|x| x == "json")));
         old.sort_by_key(|s| s.created);
         old.into_iter().for_each(|s| me.begin(s));
-        me
+    }
+
+    fn shifts(&self) -> PathBuf {
+        self.hub.home.path().join("shifts")
+    }
+
+    /// What travels with a shift, and later only its result.
+    fn parcel(&self, id: &str) -> PathBuf {
+        self.shifts().join(id)
     }
 
     fn folder(&self) -> PathBuf {
@@ -242,11 +314,9 @@ impl Tasks {
         let line = line.trim();
         ensure!(!line.is_empty(), "NO_COMMAND");
         ensure!(dir.is_absolute() && dir.is_dir(), "FOLDER_GONE: {} is not a folder", dir.display());
-        let same = |v: &View| v.state.open() && v.dir.as_os_str().eq_ignore_ascii_case(dir);
+        let same = |v: &View| v.shift.is_none() && v.state.open() && v.dir.as_os_str().eq_ignore_ascii_case(dir);
         ensure!(!self.views().iter().any(same), "PROJECT_BUSY");
-        let mut id = [0; 8];
-        getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-        let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let id = new_id()?;
         let saved = Saved {
             id: id.clone(),
             peer: peer.fingerprint,
@@ -256,6 +326,7 @@ impl Tasks {
             sent: None,
             started: false,
             stopped: false,
+            shift: None,
         };
         std::fs::create_dir_all(self.folder())?;
         write_json(&self.file(&id), &saved)?;
@@ -269,8 +340,43 @@ impl Tasks {
         Ok(id)
     }
 
+    /// Hands work over to Claude Code on the other PC. It is packed as it is now,
+    /// and what happens in the project later does not matter. Blocking.
+    pub fn start_shift(self: &Arc<Self>, peer: &Peer, mut request: Request) -> Result<String> {
+        ensure!(request.dir.is_absolute() && request.dir.is_dir(), "FOLDER_GONE: {} is not a folder", request.dir.display());
+        ensure!(request.session.is_some() || !request.prompt.trim().is_empty(), "NO_COMMAND");
+        request.secrets = self.hub.home.config()?.may_send_secrets(&snapshot::root(&request.dir)?);
+        let id = new_id()?;
+        let parcel = self.parcel(&id);
+        std::fs::create_dir_all(&parcel)?;
+        let owner = self.hub.home.identity()?.fingerprint().to_string();
+        if let Err(e) = shift::pack(&parcel, &owner, &request) {
+            let _ = std::fs::remove_dir_all(&parcel);
+            return Err(e);
+        }
+        let saved = Saved {
+            id: id.clone(),
+            peer: peer.fingerprint,
+            dir: request.dir.clone(),
+            line: request.title.clone(),
+            created: clock::now_ms(),
+            sent: None,
+            started: false,
+            stopped: false,
+            shift: Some(request),
+        };
+        std::fs::create_dir_all(self.folder())?;
+        write_json(&self.file(&id), &saved)?;
+        self.begin(saved);
+        Ok(id)
+    }
+
     fn begin(self: &Arc<Self>, saved: Saved) {
         let (id, changed) = (saved.id.clone(), Arc::new(Notify::new()));
+        let snapshot = saved.shift.as_ref().and_then(|_| Some(shift::order(&self.parcel(&id)).ok()?.snapshot));
+        let start = snapshot.as_ref().map(|s| s.commit.clone()).unwrap_or_default();
+        let shift = saved.shift.as_ref().map(|r| Shift { request: r.clone(), start, ..Default::default() });
+        let held = saved.sent.as_ref().map(|s| s.held.clone());
         let view = View {
             id: id.clone(),
             line: saved.line.clone(),
@@ -282,6 +388,9 @@ impl Tasks {
             created: saved.created,
             ended: None,
             last: String::new(),
+            handed: saved.started,
+            left_out: snapshot.map(|s| s.left_out).or(held).unwrap_or_default(),
+            shift,
         };
         {
             let mut list = self.list.lock().unwrap();
@@ -293,13 +402,22 @@ impl Tasks {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let end = me.follow(&id, &changed).await;
+            let is_shift = me.saved(&id).is_ok_and(|s| s.shift.is_some());
+            let fetched = me.parcel(&id).join(FETCHED);
+            let mut end = if fetched.exists() { Ok(End::Code(0)) } else { me.follow(&id, &changed).await };
+            if let (true, Ok(End::Code(_))) = (is_shift, &end) {
+                end = me.bring(&id).await;
+            }
             // A failure can leave the result on the other PC. The file stays
             // too then, and the user can try again.
             let keep = match &end {
                 Ok(_) => false,
+                Err(_) if fetched.exists() => true,
                 Err(_) => me.saved(&id).and_then(|s| me.peer(s.peer)).is_ok() && me.is_there(&id).await.unwrap_or(true),
             };
+            if let (true, Ok(End::Stopped)) = (is_shift, &end) {
+                let _ = std::fs::remove_dir_all(me.parcel(&id));
+            }
             if !keep {
                 let _ = std::fs::remove_file(me.file(&id));
             }
@@ -312,7 +430,109 @@ impl Tasks {
                     Err(e) => (v.state, v.error) = (State::Failed, Some(format!("{e:#}"))),
                 }
             });
+            if is_shift && !keep {
+                me.keep_result(&id);
+            }
         });
+    }
+
+    /// Puts the result of a shift into the project.
+    async fn bring(&self, id: &str) -> Result<End> {
+        let request = self.saved(id)?.shift.context("this is not a shift")?;
+        let parcel = self.parcel(id);
+        let back = tokio::task::spawn_blocking(move || {
+            std::fs::write(parcel.join(FETCHED), "")?;
+            shift::bring(&parcel, &request)
+        })
+        .await??;
+        let code = i32::from(back.report.ended == shift::Ended::Failed);
+        self.with(id, |t| {
+            t.view.error = back.report.error.clone();
+            if let Some(s) = &mut t.view.shift {
+                s.back = Some(back);
+            }
+        });
+        Ok(End::Code(code))
+    }
+
+    /// From a finished shift only what the user sees stays on the disk.
+    fn keep_result(&self, id: &str) {
+        let parcel = self.parcel(id);
+        let Some(view) = self.views().into_iter().find(|v| v.id == id).filter(|v| v.shift.as_ref().is_some_and(|s| s.back.is_some())) else { return };
+        let keep = || -> Result<()> {
+            write_json(&parcel.join(DONE), &view)?;
+            for e in std::fs::read_dir(&parcel)?.flatten().filter(|e| e.file_name() != DONE) {
+                let p = e.path();
+                if p.is_dir() { std::fs::remove_dir_all(p)? } else { std::fs::remove_file(p)? }
+            }
+            Ok(())
+        };
+        if let Err(e) = keep() {
+            eprintln!("shift {id}: {e:#}");
+        }
+    }
+
+    /// A finished shift with its project and result.
+    fn finished(&self, id: &str) -> Result<(View, Shift, Back)> {
+        let view = self.views().into_iter().find(|v| v.id == id).context("the task was removed")?;
+        let shift = view.shift.clone().context("this is not a shift")?;
+        let back = shift.back.clone().context("there is no result yet")?;
+        Ok((view, shift, back))
+    }
+
+    /// The changes of a shift as text. Blocking.
+    pub fn changes(&self, id: &str) -> Result<String> {
+        let (view, shift, back) = self.finished(id)?;
+        let mut text = String::new();
+        for b in &back.branches {
+            if back.branches.len() > 1 {
+                text += &format!("### {b}\n");
+            }
+            text += &snapshot::changes(&view.dir, b, &shift.start)?;
+            text.push('\n');
+        }
+        Ok(text)
+    }
+
+    /// Takes the changes over into the project. Blocking.
+    pub fn adopt(&self, id: &str) -> Result<()> {
+        let (view, shift, back) = self.finished(id)?;
+        let root = snapshot::root(&view.dir)?;
+        snapshot::adopt(&root, back.branches.first().context("NO_CHANGES")?, &shift.start)?;
+        self.with(id, |t| t.view.shift.as_mut().into_iter().for_each(|s| s.adopted = true));
+        self.keep_result(id);
+        Ok(())
+    }
+
+    /// Where to go on with a returned session: folder, number, and what to say.
+    pub fn go_on(&self, id: &str) -> Result<(PathBuf, String, String)> {
+        let (view, _, back) = self.finished(id)?;
+        let session = back.session.context("SESSION_GONE")?;
+        let work = match back.branches.first() {
+            Some(b) => format!("{} {b}.", t("Your work is in the branch", "Tvoja práca je vo vetve")),
+            None => t("You changed no files.", "Žiadne súbory si nezmenil.").into(),
+        };
+        let say = format!(
+            "{} {}. {work} {}",
+            t("This session is back on my laptop, the project is again in", "Táto relácia sa vrátila na môj laptop, projekt je znova v"),
+            view.dir.display(),
+            t(
+                "My own branch and files have not changed. Do nothing yet, only sum up in a few sentences what I have to decide.",
+                "Moja vetva ani súbory sa nezmenili. Zatiaľ nič nerob, iba mi v pár vetách zhrň, čo treba rozhodnúť.",
+            )
+        );
+        Ok((view.dir, session, say))
+    }
+
+    /// Lets a shift end now and send what it has.
+    pub async fn finish(&self, id: &str) -> Result<()> {
+        let saved = self.saved(id)?;
+        ensure!(saved.shift.is_some() && saved.started, "it has not begun yet");
+        let peer = self.peer(saved.peer)?;
+        ensure!(self.hub.links.online(peer.fingerprint), "OFFLINE");
+        task::finish_there(Way::Links(&self.hub.links), &peer, id).await?;
+        self.with(id, |t| t.view.shift.as_mut().into_iter().for_each(|s| s.ending = true));
+        Ok(())
     }
 
     fn saved(&self, id: &str) -> Result<Saved> {
@@ -372,6 +592,12 @@ impl Tasks {
                 }
                 return Ok(End::Stopped);
             }
+            // A silent PC first gets the programs that the work may need.
+            if !there && !saved.started && !self.care.ready(peer.fingerprint) {
+                self.with(id, |t| t.view.state = State::Waiting);
+                let _ = timeout(Duration::from_millis(500), changed.notified()).await;
+                continue;
+            }
             self.with(id, |t| {
                 t.view.state = State::Running;
                 // The output comes again from the start.
@@ -382,11 +608,18 @@ impl Tasks {
                 let mut out = Output { tasks: self, id, lines: Lines::default() };
                 if !there {
                     ensure!(!saved.started, "TASK_GONE: the other PC no longer has this task");
-                    let sent = run::prepare(&saved.dir, &saved.line, &[]).await?;
+                    let sent = match saved.shift {
+                        Some(_) => run::prepare_shift(&self.parcel(id), &saved.line).await?,
+                        None => {
+                            let secrets = self.hub.home.config()?.may_send_secrets(&saved.dir);
+                            run::prepare(&saved.dir, &saved.line, &[], secrets).await?
+                        }
+                    };
                     // Before it starts: the answer could get lost.
                     self.save(id, |s| s.sent = Some(sent.clone()))?;
                     run::start(way, &peer, &sent, id, &mut out).await?;
                     self.save(id, |s| s.started = true)?;
+                    self.with(id, |t| t.view.handed = true);
                 }
                 let sent = self.saved(id)?.sent.context("the task file is incomplete")?;
                 let (code, confirmed) = task::fetch(way, &peer, id, &sent, &mut out).await?;
@@ -430,6 +663,9 @@ impl Tasks {
             }
             if !text.is_empty() {
                 t.view.last = text.clone();
+                if let Some(s) = &mut t.view.shift {
+                    s.answers |= !shift::is_own(&text);
+                }
             }
             t.add(text);
         });
@@ -459,21 +695,50 @@ impl Tasks {
     }
 
     /// Runs the same again, or gets a result that did not come back whole.
-    pub fn again(self: &Arc<Self>, id: &str) -> Result<String> {
+    /// `peer` is used if the one from the last time is not known. Blocking.
+    pub fn again(self: &Arc<Self>, id: &str, peer: &Peer) -> Result<String> {
         let saved = self.saved(id)?;
-        if self.views().iter().any(|v| v.id == id && v.state.open()) {
+        let view = self.views().into_iter().find(|v| v.id == id).context("the task was removed")?;
+        if view.state.open() {
             bail!("PROJECT_BUSY");
         }
         if self.file(id).exists() {
             self.begin(saved);
             return Ok(id.into());
         }
-        self.start(&self.peer(saved.peer)?, &saved.dir, &saved.line)
+        let peer = self.peer(saved.peer).unwrap_or(peer.clone());
+        let Some(shift) = view.shift else { return self.start(&peer, &saved.dir, &saved.line) };
+        let mut request = shift.request;
+        // The same time of day, but the next one.
+        while request.until.is_some_and(|u| u <= clock::now_ms()) {
+            request.until = request.until.map(|u| u + 24 * 3600 * 1000);
+        }
+        self.start_shift(&peer, request)
     }
 
     /// Removes a finished task from the list.
     pub fn forget(&self, id: &str) {
-        self.list.lock().unwrap().retain(|t| t.saved.id != id || t.view.state.open());
+        let mut list = self.list.lock().unwrap();
+        if list.iter().any(|t| t.saved.id == id && !t.view.state.open()) {
+            list.retain(|t| t.saved.id != id);
+            let _ = std::fs::remove_dir_all(self.parcel(id));
+            let _ = std::fs::remove_file(self.file(id));
+        }
+    }
+
+    /// Removes a finished shift together with its branches. Blocking.
+    pub fn discard(&self, id: &str) -> Result<()> {
+        let (view, _, back) = self.finished(id)?;
+        if let Ok(root) = snapshot::root(&view.dir) {
+            snapshot::discard(&root, &back.branches)?;
+        }
+        self.forget(id);
+        Ok(())
+    }
+
+    /// Something is on its way to a PC that is on.
+    pub fn handing_over(&self) -> bool {
+        self.list.lock().unwrap().iter().any(|t| t.view.state.open() && !t.view.handed && self.hub.links.online(t.saved.peer))
     }
 }
 
@@ -515,9 +780,16 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = Peer { name: name.into(), fingerprint: home.identity().unwrap().fingerprint(), addr: l.local_addr().unwrap().to_string() };
         let hub = Hub::new(home).unwrap();
+        hub.start().unwrap();
         let h = hub.clone();
         tokio::spawn(async move { h.serve(l).await.unwrap() });
         (hub, peer)
+    }
+
+    fn list(hub: &Arc<Hub>) -> Arc<Tasks> {
+        let tasks = Tasks::new(hub.clone(), Care::new(hub.clone(), |_| Ok(vec![])));
+        tasks.resume();
+        tasks
     }
 
     async fn until(what: &str, f: impl Fn() -> bool) {
@@ -539,7 +811,7 @@ mod tests {
         let closing = tokio::runtime::Runtime::new().unwrap();
         let first = {
             let _inside = closing.enter();
-            Tasks::new(a.clone())
+            list(&a)
         };
         let line = "echo hello & ping -n 5 127.0.0.1 >nul & echo x>new.txt & exit 3";
         let id = {
@@ -557,7 +829,7 @@ mod tests {
         closing.shutdown_background();
         sleep(Duration::from_millis(300)).await;
         assert!(first.file(&id).exists());
-        let second = Tasks::new(a.clone());
+        let second = list(&a);
         until("result", || second.views()[0].ended.is_some()).await;
         assert_eq!((second.views()[0].code, &second.views()[0].error), (Some(3), &None));
         assert_eq!(second.views()[0].state, State::Failed);
@@ -574,14 +846,14 @@ mod tests {
         b.home.save_peer(pa).unwrap();
         let project = d.path().join("project");
         std::fs::create_dir(&project).unwrap();
-        let tasks = Tasks::new(a.clone());
+        let tasks = list(&a);
         let id = tasks.start(&pb, &project, "ping -n 60 127.0.0.1").unwrap();
         until("start", || tasks.saved(&id).unwrap().started).await;
         tasks.stop(&id).unwrap();
         until("stop", || tasks.views()[0].state == State::Stopped).await;
         assert!(task::there(Way::Links(&a.links), &pb).await.unwrap().is_empty());
         b.home.change_config(|c| c.helper = false).unwrap();
-        let again = tasks.again(&id).unwrap();
+        let again = tasks.again(&id, &pb).unwrap();
         until("refusal", || tasks.views()[0].state == State::Failed).await;
         assert!(tasks.views()[0].error.as_ref().unwrap().contains("HELPER_OFF"));
         assert!(!tasks.file(&again).exists());

@@ -1,8 +1,15 @@
 //! Changes to this PC that the user asks for: firewall and shortcuts.
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsStr, path::{Path, PathBuf}, process::ExitStatus};
-use usync_core::{job::command, lang::t, paths};
+use usync_core::{
+    config::{read_json, write_json},
+    job::command,
+    lang::t,
+    paths, Home,
+};
 
+/// What came out of turning this PC into a silent one or back.
+const SILENT: &str = "silent.json";
 const FIREWALL: &str = include_str!("../../../scripts/allow-firewall.ps1");
 
 fn powershell(script: &str, env: &[(&str, &OsStr)]) -> Result<ExitStatus> {
@@ -15,15 +22,41 @@ fn powershell(script: &str, env: &[(&str, &OsStr)]) -> Result<ExitStatus> {
         .context("starting PowerShell")
 }
 
-/// Asks for administrator rights. False if the user declined or it failed.
-pub fn elevate_firewall() -> Result<bool> {
+/// Runs this program with administrator rights, for which Windows asks the
+/// user. False if the user declined or it failed.
+fn elevate(args: &str) -> Result<bool> {
     let status = powershell(
-        "try { $p = Start-Process -FilePath $env:USYNC_EXE -ArgumentList 'firewall' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop }
+        "try { $p = Start-Process -FilePath $env:USYNC_EXE -ArgumentList $env:USYNC_ARGS -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop }
         catch { exit 1 }
         exit $p.ExitCode",
-        &[],
+        &[("USYNC_ARGS", args.as_ref())],
     )?;
     Ok(status.success())
+}
+
+pub fn elevate_firewall() -> Result<bool> {
+    elevate("firewall")
+}
+
+/// Turns this PC into a silent one or back. Windows asks the user once.
+pub fn silent(home: &Home, on: bool) -> Result<()> {
+    let note = home.path().join(SILENT);
+    let _ = std::fs::remove_file(&note);
+    // Windows does not allow quotes in names of folders.
+    let done = elevate(&format!("--home \"{}\" service {}", home.path().display(), if on { "install" } else { "remove" }))?;
+    let error: Option<String> = read_json::<Option<String>>(&note)?.flatten();
+    ensure!(done, "{}", error.unwrap_or_else(|| "ADMIN_DECLINED".into()));
+    // The services start by themselves, and nobody sends anything from a silent PC.
+    let shortcuts = Shortcut::Startup.set(!on && home.config()?.helper).and_then(|()| if on { Shortcut::SendTo.set(false) } else { Ok(()) });
+    if let Err(e) = shortcuts {
+        eprintln!("{e:#}");
+    }
+    Ok(())
+}
+
+/// Leaves the result for [`silent`], which waits for it in another process.
+pub fn note_silent(home: &Home, r: &Result<()>) {
+    let _ = write_json(&home.path().join(SILENT), &r.as_ref().err().map(|e| format!("{e:#}")));
 }
 
 /// Needs administrator rights. Covers both programs in this folder.
@@ -81,4 +114,20 @@ impl Shortcut {
         ensure!(status.success() && path.exists(), "the shortcut was not created");
         Ok(())
     }
+}
+
+/// Opens a terminal in which a session of Claude Code goes on.
+pub fn continue_session(dir: &Path, session: &str, say: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_CONSOLE};
+    std::process::Command::new("powershell.exe")
+        // Passed as variables, so that no text can break the quoting.
+        .args(["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", "claude --resume $env:USYNC_SESSION $env:USYNC_SAY"])
+        .env("USYNC_SESSION", session)
+        .env("USYNC_SAY", say.replace('"', "'"))
+        .current_dir(dir)
+        .creation_flags(CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .context("starting PowerShell")?;
+    Ok(())
 }

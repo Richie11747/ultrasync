@@ -27,6 +27,7 @@ impl Pc {
         let addr = l.local_addr().unwrap().to_string();
         let peer = Peer { name: name.into(), fingerprint: home.identity().unwrap().fingerprint(), addr };
         let hub = Hub::new(home).unwrap();
+        hub.start().unwrap();
         let h = hub.clone();
         tokio::spawn(async move { h.serve(l).await.unwrap() });
         fs::create_dir(dir.path().join("f")).unwrap();
@@ -131,7 +132,9 @@ async fn changes_travel_both_ways() {
     // Edits on both sides at the same time, in different files.
     a.write("x/a.txt", "changed by A");
     b.write("b.txt", "changed by B");
-    until("edits", || fs::read(b.root().join("x/a.txt")).unwrap() == b"changed by A" && fs::read(a.root().join("b.txt")).unwrap() == b"changed by B").await;
+    // While a file is being replaced it cannot be read for a moment.
+    let has = |p: &Pc, name: &str, text: &str| fs::read_to_string(p.root().join(name)).is_ok_and(|t| t == text);
+    until("edits", || has(&b, "x/a.txt", "changed by A") && has(&a, "b.txt", "changed by B")).await;
 
     // Deleting and moving.
     fs::remove_dir_all(a.root().join("empty")).unwrap();
