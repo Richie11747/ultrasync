@@ -500,12 +500,19 @@ mod tests {
         assert!(set_permissions(&dir, "").is_err());
     }
 
+    /// Our account as Windows writes it in permissions. It has a short name for
+    /// the first administrator, and never one for a service.
+    fn me() -> String {
+        let me = account::own().unwrap();
+        if me.starts_with("S-1-5-21-") && me.ends_with("-500") { "LA".into() } else { me }
+    }
+
     #[test]
     fn one_account_is_kept_out_and_let_in_again() {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("a.txt"), "1").unwrap();
         // Someone else's denial changes nothing for us.
-        let (me, other) = (account::own().unwrap(), "S-1-5-80-1-2-3-4-5");
+        let (me, other) = (me(), "S-1-5-80-1-2-3-4-5");
         let before = permissions(d.path()).unwrap();
         keep_out(d.path(), other).unwrap();
         assert!(fs::read_dir(d.path()).is_ok());
@@ -522,7 +529,7 @@ mod tests {
     fn a_new_folder_is_closed_and_not_from_an_administrator() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("x");
-        let me = account::own().unwrap();
+        let me = me();
         create_closed(&p, &format!("D:P(A;OICI;FA;;;{me})")).unwrap();
         assert_eq!(permissions(&p).unwrap(), format!("D:P(A;OICI;FA;;;{me})"));
         assert!(create_closed(&p, "D:P(A;;FA;;;SY)").is_err(), "it exists");

@@ -43,6 +43,23 @@ is possible only without moving them between folders; that alone limits it to ab
 Memory of `UltraSync.exe`: 160 MB with the window open, most of it the web view,
 and 10 MB with the window closed.
 
+## The silent PC, version 0.8
+
+`node experiments/silent.mjs` sets the three services up on this PC, uses them, tries
+to do harm and removes everything. On 2026-12-26 all checks passed. Until then it had
+found these mistakes, which are fixed:
+
+- A bad new version could stay, because the old one had just said that all is well.
+- Commands could ping devices at home.
+- The trial itself could not see processes of the services, so it had always found
+  that none was left.
+
+A browser without a window works there only with `--no-sandbox`. Windows keeps two empty
+profiles of the services until its next start, and they are removed then.
+
+The way from 0.6.0 was tried with two copies: the old program sends the new one, which
+then replaces the old one and keeps its keys and settings.
+
 ## Still open
 
 - Everything between two real PCs, including sleep and a pulled cable.
