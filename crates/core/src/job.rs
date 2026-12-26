@@ -149,10 +149,19 @@ mod tests {
         os::windows::io::AsRawHandle,
         process::Stdio,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ};
+    use windows_sys::Win32::Security::{AdjustTokenPrivileges, TOKEN_ADJUST_PRIVILEGES};
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ};
 
     #[test]
     fn nobody_looks_into_a_protected_process() {
+        // An administrator who debugs programs could look into all of them.
+        // SAFETY: the token is checked and closed.
+        unsafe {
+            let mut token = null_mut();
+            assert!(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) != 0);
+            assert!(AdjustTokenPrivileges(token, 1, null(), 0, null_mut(), null_mut()) != 0);
+            CloseHandle(token);
+        }
         let mut c = command("cmd.exe").args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
         // SAFETY: every handle is checked and closed.
         let may = |what| unsafe {
@@ -161,7 +170,6 @@ mod tests {
         };
         assert!(may(PROCESS_VM_READ));
         protect(c.as_raw_handle(), true).unwrap();
-        // An administrator who debugs programs could still do it.
         assert!(!may(PROCESS_VM_READ) && may(PROCESS_QUERY_LIMITED_INFORMATION) && may(PROCESS_TERMINATE));
         protect(c.as_raw_handle(), false).unwrap();
         assert!(!may(PROCESS_VM_READ) && may(PROCESS_QUERY_LIMITED_INFORMATION) && !may(PROCESS_TERMINATE));

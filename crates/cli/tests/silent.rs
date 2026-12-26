@@ -16,6 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     ptr::null_mut,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
@@ -25,11 +26,7 @@ use usync_core::{
 };
 use usync_net::{client, frame, pipe, sign};
 use usync_service::{limits, Part, Place};
-use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::{Authorization::ConvertSidToStringSidW, PSID},
-    System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory},
-};
+use windows_sys::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory};
 
 mod common;
 
@@ -128,30 +125,37 @@ fn windows(place: &Place) -> BTreeMap<String, String> {
     all
 }
 
-/// Processes under the account of the worker, except the worker itself. Not even
-/// administrators may ask them for their account, but Windows has a list.
-fn strays(place: &Place) -> Vec<u32> {
-    let (who, itself) = (place.account(Part::Worker), pipe::service_process(&place.service(Part::Worker)));
+/// Numbers and names of processes that nobody at the screen has started.
+fn services() -> Vec<(u32, String)> {
     let (mut list, mut count) = (null_mut(), 0);
     // SAFETY: Windows allocates the list with so many entries, and we free it.
-    // An account may be missing, and its text ends with a zero.
+    // The names end with a zero.
     unsafe {
         assert!(WTSEnumerateProcessesW(null_mut(), 0, 1, &mut list, &mut count) != 0, "the list of processes");
-        let of = |sid| {
-            let mut text = null_mut();
-            if PSID::is_null(sid) || ConvertSidToStringSidW(sid, &mut text) == 0 {
-                return String::new();
-            }
+        let name = |text: *const u16| {
             let len = (0..).take_while(|i| *text.add(*i) != 0).count();
-            let account = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-            LocalFree(text.cast());
-            account
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, len)).to_lowercase()
         };
         let all = std::slice::from_raw_parts(list, count as usize);
-        let ids = all.iter().filter(|p| Some(p.ProcessId) != itself && of(p.pUserSid) == who).map(|p| p.ProcessId).collect();
+        let all = all.iter().filter(|p| p.SessionId == 0 && !p.pProcessName.is_null()).map(|p| (p.ProcessId, name(p.pProcessName))).collect();
         WTSFreeMemory(list.cast());
-        ids
+        all
     }
+}
+
+/// Programs that commands of this trial start and that run now, except those that
+/// ran before it. Not even administrators may ask them for their account.
+fn strays() -> Vec<(u32, String)> {
+    const NAMES: [&str; 9] = ["ping.exe", "node.exe", "cmd.exe", "conhost.exe", "powershell.exe", "git.exe", "bash.exe", "claude.exe", "msedge.exe"];
+    static BEFORE: OnceLock<Vec<(u32, String)>> = OnceLock::new();
+    let before = BEFORE.get_or_init(services);
+    services().into_iter().filter(|p| NAMES.contains(&p.1.as_str()) && !before.contains(p)).collect()
+}
+
+#[test]
+fn processes_of_services_can_be_seen() {
+    let all = services();
+    assert!(all.iter().any(|p| p.1 == "services.exe"), "{all:?}");
 }
 
 /// Runs a command on the silent PC. Returns its code and output.
@@ -215,17 +219,18 @@ fn work(r: &mut Report, laptop: &Pc, project: &Path, place: &Place, claude: bool
     let mut seen = vec![];
     while seen.is_empty() && begin.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(200));
-        seen = strays(place);
+        seen = strays();
     }
     // Otherwise it would mean nothing that none is left later.
     r.check("processes of commands can be seen", !seen.is_empty(), format!("{seen:?}"));
     let _ = laptop.wait(60, |s| !task(s, &id)["ended"].is_null());
     let _ = laptop.ask(json!({ "do": "task_forget", "id": id }));
-    let special = |out: &str| out.split_whitespace().filter(|w| w.starts_with("Se") && w.ends_with("Privilege")).count();
-    let (here, (_, out)) = (text(&run("whoami.exe", &["/priv"])), there(laptop, project, "whoami /user & whoami /priv"));
-    // With none at all, whoami itself fails, but only after it has said who it is.
-    let good = special(&here) > 0 && special(&out) == 0 && out.contains(&place.account(Part::Worker));
-    r.check("commands have no special rights", good, format!("{} here, there: {out}", special(&here)));
+    fs::write(project.join("rights.ps1"), include_str!("rights.ps1")).unwrap();
+    let line = "powershell -NoProfile -ExecutionPolicy Bypass -File rights.ps1";
+    let here = text(&Command::new("cmd.exe").args(["/d", "/c", line]).current_dir(project).output().unwrap());
+    let (_, out) = there(laptop, project, line);
+    let good = here.contains("rights: True") && !here.contains("rights: True 0") && out.lines().any(|l| l.trim() == "rights: True 0");
+    r.check("commands have no special rights", good, format!("here {here}, there {out}"));
 }
 
 /// The address of the router, from the numbers in the table of routes.
@@ -290,7 +295,7 @@ fn harm(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
     }
     r.check("all attempts were made", out.contains("@end") && all.len() > 40, format!("{} of them, code {code:?} {}", all.len(), if all.len() > 40 { "" } else { &out }));
     std::thread::sleep(Duration::from_secs(2));
-    let left = strays(place);
+    let left = strays();
     r.check("nothing stays after a command", left.is_empty(), format!("{left:?}"));
     // What Windows itself has started for it had the same limits.
     let own = place.work().unwrap().join("home\\AppData\\Local\\Temp");
@@ -518,6 +523,7 @@ fn a_silent_pc_works_alone_and_does_no_harm() {
     let _ = fs::remove_dir_all(place.root().unwrap());
     r.check("nothing is left of an earlier trial", out.status.success() && !place.root().unwrap().exists(), text(&out));
     let before = windows(&place);
+    strays();
     before.iter().for_each(|(k, v)| r.say(format!("before, {k}: {v}")));
     let project = dir.join("project");
     fs::create_dir(&project).unwrap();
@@ -564,12 +570,13 @@ fn a_silent_pc_works_alone_and_does_no_harm() {
         laptop.kill();
         let _ = fs::copy(laptop.home.path().join("tools.json"), &read);
         println!("{}", silent.logs());
-        r.say(format!("processes of commands before the removal: {:?}", strays(&place)));
+        r.say(format!("processes of commands before the removal: {:?}", strays()));
     }
     let out = silent.service(&["remove"], "");
     silent.there = false;
     r.check("removal", out.status.success(), text(&out));
-    r.say(format!("processes of commands after the removal: {:?}", strays(&place)));
+    let left = strays();
+    r.check("no process stays after the removal", left.is_empty(), format!("{left:?}"));
     for (k, v) in windows(&place) {
         let old = before.get(&k);
         r.check(&format!("as before: {k}"), old == Some(&v), if old == Some(&v) { String::new() } else { format!("{old:?} is now {v}") });
