@@ -75,7 +75,7 @@ async fn agent_survives_garbage_and_oversized_probe() {
 mod commands {
     use super::*;
     use std::{fs, sync::atomic::{AtomicU32, Ordering}};
-    use usync_core::protocol::TaskState;
+    use usync_core::protocol::{Step, TaskState};
     use usync_jobs::{
         run::{self, Note, Screen, Sent},
         task,
@@ -149,6 +149,7 @@ mod commands {
         refused_unless_allowed
         a_background_task_waits_for_its_owner
         a_background_task_can_be_cancelled_and_followed
+        a_look_goes_through_its_steps_and_makes_way
         much_output_arrives_whole
     }
 
@@ -252,6 +253,77 @@ mod commands {
         assert_eq!(fs::read_to_string(p("in.txt.from-other-pc")).unwrap().trim(), "two");
         assert_eq!(state(&a, &b, id).await, None);
         assert_eq!(remote(&a, &b, &dir, "exit 0", &[]).await.unwrap(), 0);
+    }
+
+    #[derive(Default)]
+    struct Look(String, Vec<i32>);
+
+    impl Screen for Look {
+        fn output(&mut self, b: &[u8]) -> anyhow::Result<()> {
+            self.0 += &String::from_utf8_lossy(b);
+            Ok(())
+        }
+        fn note(&mut self, n: Note) {
+            match n {
+                Note::Steps(codes) => self.1 = codes.to_vec(),
+                Note::Received(_) => panic!("a file came back"),
+                _ => {}
+            }
+        }
+    }
+
+    async fn a_look_goes_through_its_steps_and_makes_way(apart: bool) {
+        let (a, b, d) = pair(apart).await;
+        let dir = project(&d);
+        fs::write(dir.join("a.txt"), "mine").unwrap();
+        let number = || format!("{:016x}", NUMBER.fetch_add(1, Ordering::Relaxed));
+        let look = async |dir: &std::path::Path, steps: &[(&str, bool)]| {
+            let steps = steps.iter().map(|(line, needed)| Step { line: line.to_string(), needed: *needed }).collect();
+            let (id, sent) = (number(), run::prepare(dir, "look", &[], false).await.unwrap().looking(steps));
+            run::start(Way::Direct(&a.home), &b.peer, &sent, &id, &mut Quiet).await.unwrap();
+            (id, sent)
+        };
+        let end = async |(id, sent): &(String, Sent)| {
+            let mut out = Look::default();
+            let r = task::fetch(Way::Direct(&a.home), &b.peer, id, sent, &mut out).await;
+            r.map(|(code, _)| (code, out.0, out.1))
+        };
+        // One that fails does not stop the others, unless they need it.
+        let first = look(&dir, &[("echo one& echo changed>a.txt& echo x>made.txt", true), ("echo two& exit 4", false), ("echo three& exit 5", true), ("echo four", false)]).await;
+        let (code, said, codes) = end(&first).await.unwrap();
+        assert_eq!((code, codes), (4, vec![0, 4, 5]));
+        let parts: Vec<&str> = said.split_whitespace().filter(|w| *w != "»" && *w != "usync").collect();
+        assert_eq!(parts, ["1/4", "one", "2/4", "two", "3/4", "three"]);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "mine");
+        assert!(!dir.join("made.txt").exists());
+        // The next command begins with exactly our files, and brings back only its own.
+        assert_eq!(remote(&a, &b, &dir, "(if exist made.txt exit 9) & findstr mine a.txt", &[]).await.unwrap(), 0);
+
+        // Other work goes first: in the same project, and a task from anywhere.
+        let elsewhere = d.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("b.txt"), "b").unwrap();
+        for own in [true, false] {
+            let long = look(&dir, &[("echo x>made.txt& ping -n 60 127.0.0.1 >nul", false)]).await;
+            while state(&a, &b, &long.0).await != Some(TaskState::Running) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let begin = std::time::Instant::now();
+            if own {
+                assert_eq!(remote(&a, &b, &dir, "if exist made.txt exit 9", &[]).await.unwrap(), 0);
+            } else {
+                // A command that ends with the client does not wait for a turn.
+                assert_eq!(remote(&a, &b, &elsewhere, "exit 0", &[]).await.unwrap(), 0);
+                assert_eq!(state(&a, &b, &long.0).await, Some(TaskState::Running));
+                let id = number();
+                let sent = start(&a, &b, &elsewhere, &id, "exit 0").await;
+                assert_eq!(fetch(&a, &b, &id, &sent).await, (0, true));
+            }
+            assert!(begin.elapsed().as_secs() < 20);
+            assert_eq!(state(&a, &b, &long.0).await, None);
+            assert!(end(&long).await.is_err());
+        }
     }
 
     async fn a_background_task_can_be_cancelled_and_followed(apart: bool) {

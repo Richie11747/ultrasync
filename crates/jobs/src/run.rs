@@ -21,7 +21,7 @@ use tokio::{
     time::{interval, timeout},
 };
 use usync_core::{
-    protocol::{FileInfo, OpenKind, Reply, Run, HEARTBEAT, HEARTBEAT_LIMIT},
+    protocol::{FileInfo, OpenKind, Reply, Run, Step, HEARTBEAT, HEARTBEAT_LIMIT},
     sysinfo::SystemInfo,
     Home, Peer,
 };
@@ -127,10 +127,12 @@ pub(crate) async fn fetch_missing(s: &mut dyn Wire, root: &Path, wanted: &Files)
 /// Agent side.
 pub(crate) async fn serve(home: &Home, s: &mut dyn Wire, run: Run) -> Result<()> {
     ensure!(run.project.len() == 32 && run.project.bytes().all(|b| b.is_ascii_hexdigit()), "bad project id");
-    ensure!(run.task.is_some() || !run.shift, "a shift goes on without the client");
+    ensure!(run.task.is_some() || !run.shift && !run.quiet && run.steps.is_empty(), "this goes on without the client");
     let base = home.work()?.join(&run.project);
     let root = base.join("files");
     fs::create_dir_all(&root)?;
+    // Only a task waits for its turn, and shifts have their own.
+    task::make_way(home, &base, run.task.is_some() && !run.shift && !run.quiet).await?;
     let lock = task::lock(&base)?;
     task::ensure_collected(&base)?;
     frame::write(s, &Reply::Ok).await?;
@@ -150,37 +152,50 @@ pub(crate) async fn serve(home: &Home, s: &mut dyn Wire, run: Run) -> Result<()>
 
     let (r, w) = (root.clone(), wanted.clone());
     let stamps = busy(s, blocking(move || Ok(project::stamps(&r, &w)))).await?;
-    if let Some(id) = run.task {
-        task::start(home, &base, lock, id, run.line, run.shift, run.get, wanted, stamps)?;
+    if let Some(id) = run.task.clone() {
+        task::start(home, &base, lock, id, Run { task: None, ..run }, wanted, stamps)?;
         return frame::write(s, &Reply::Ok).await;
     }
     println!("running for a paired PC: {}", run.line);
     let code = execute(home, s, run.line, &root).await?;
     println!("  ended with code {code}");
 
-    send_back(s, &base, &wanted, stamps, &run.get, code).await
+    send_back(s, &base, &wanted, stamps, &run.get, Reply::Exit { code, steps: vec![] }, false).await
 }
 
-/// Sends the exit code and every file that differs from what was received.
+/// Looks what a command has left in the project, and notes it: what the client
+/// does not have the next time is removed then.
+pub(crate) fn remember(base: &Path, wanted: &Files, stamps: &Stamps) -> Result<Files> {
+    let after = project::scan_after(&base.join("files"), wanted, stamps)?;
+    let all: BTreeSet<&String> = wanted.keys().chain(after.keys()).collect();
+    fs::write(base.join("known.json"), serde_json::to_vec(&all)?)?;
+    Ok(after)
+}
+
+/// Sends the exit code and, unless `quiet`, every file that differs from what was
+/// received.
 pub(crate) async fn send_back(
     s: &mut dyn Wire,
     base: &Path,
     wanted: &Files,
     stamps: Stamps,
     get: &[String],
-    code: i32,
+    end: Reply,
+    quiet: bool,
 ) -> Result<()> {
     let root = base.join("files");
-    let (r, w) = (root.clone(), wanted.clone());
-    let after = busy(s, blocking(move || project::scan_after(&r, &w, &stamps))).await?;
-    let all: BTreeSet<&String> = wanted.keys().chain(after.keys()).collect();
-    fs::write(base.join("known.json"), serde_json::to_vec(&all)?)?;
+    let (b, w) = (base.to_path_buf(), wanted.clone());
+    let after = busy(s, blocking(move || remember(&b, &w, &stamps))).await?;
+    if quiet {
+        frame::write(s, &end).await?;
+        return frame::write(s, &Reply::Ok).await;
+    }
     let mut back: Files = after.into_iter().filter(|(n, e)| wanted.get(n) != Some(e)).collect();
     for g in get {
         let (p, r) = (project::inside(&root, g)?, root.clone());
         back.extend(busy(s, blocking(move || collect(&r, &p))).await?);
     }
-    frame::write(s, &Reply::Exit { code }).await?;
+    frame::write(s, &end).await?;
     for (name, e) in &back {
         frame::write(s, &Reply::File(info(name, e))).await?;
         copy(&mut File::open(root.join(name)).await?, s, e.size).await?;
@@ -259,6 +274,8 @@ pub enum Note<'a> {
     Kept { file: &'a str, other: &'a str },
     /// So many changed files came back.
     Received(u32),
+    /// Exit codes of the steps, see [`Run`].
+    Steps(&'a [i32]),
 }
 
 /// A command and the project as it was sent, which is needed to place the
@@ -275,6 +292,31 @@ pub struct Sent {
     /// Files that stay here, because they look like passwords.
     #[serde(default)]
     pub held: Vec<String>,
+    /// See [`Run`].
+    #[serde(default)]
+    steps: Vec<Step>,
+    #[serde(default)]
+    quiet: bool,
+}
+
+impl Sent {
+    /// Steps that only look at the project, instead of its command.
+    pub fn looking(self, steps: Vec<Step>) -> Self {
+        Self { steps, quiet: true, ..self }
+    }
+
+    /// The same for the same files.
+    pub fn key(&self) -> String {
+        key(&self.files)
+    }
+}
+
+fn key(files: &Files) -> String {
+    let mut h = blake3::Hasher::new();
+    for (name, e) in files {
+        h.update(format!("{name}\n{}\n", e.hash).as_bytes());
+    }
+    h.finalize().to_hex().to_string()
 }
 
 /// What a project looked like the last time, so that the next look is quick.
@@ -294,11 +336,7 @@ impl Look {
 
     /// Different whenever any file is.
     pub fn key(&self) -> String {
-        let mut h = blake3::Hasher::new();
-        for (name, e) in &self.files {
-            h.update(format!("{name}\n{}\n", e.hash).as_bytes());
-        }
-        h.finalize().to_hex().to_string()
+        key(&self.files)
     }
 
     /// The content of one file, as a hash.
@@ -310,7 +348,7 @@ impl Look {
     /// look like passwords may leave this PC.
     pub fn sent(&self, root: &Path, line: &str, secrets: bool) -> Sent {
         let (held, files): (Files, Files) = self.files.clone().into_iter().partition(|(f, _)| !secrets && project::secret(f));
-        Sent { root: root.into(), line: line.into(), files, get: vec![], shift: false, held: held.into_keys().collect() }
+        Sent { root: root.into(), line: line.into(), files, get: vec![], shift: false, held: held.into_keys().collect(), steps: vec![], quiet: false }
     }
 }
 
@@ -345,7 +383,7 @@ pub async fn start(way: Way<'_>, peer: &Peer, sent: &Sent, id: &str, screen: &mu
 }
 
 async fn send(way: Way<'_>, peer: &Peer, sent: &Sent, task: Option<String>, screen: &mut impl Screen) -> Result<Stream> {
-    let Sent { root, line, files, get, shift, held } = sent;
+    let Sent { root, line, files, get, shift, held, steps, quiet } = sent;
     let mut id = blake3::Hasher::new();
     id.update(way.home().identity()?.fingerprint().to_string().as_bytes());
     id.update(root.to_string_lossy().to_lowercase().as_bytes());
@@ -356,6 +394,8 @@ async fn send(way: Way<'_>, peer: &Peer, sent: &Sent, task: Option<String>, scre
         get: get.clone(),
         task,
         shift: *shift,
+        steps: steps.clone(),
+        quiet: *quiet,
     };
     let (mut s, _) = way.open(peer, OpenKind::Run(run)).await.context(NotStarted)?;
     let begin = |need: usize, bytes| {
@@ -434,7 +474,12 @@ pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, screen: &mut impl 
                 timeout(HEARTBEAT_LIMIT, s.read_exact(&mut buf)).await.context("the other PC went silent")??;
                 screen.output(&buf)?;
             }
-            Reply::Exit { code: c } => code = Some(c),
+            Reply::Exit { code: c, steps } => {
+                code = Some(c);
+                if !steps.is_empty() {
+                    screen.note(Note::Steps(&steps));
+                }
+            }
             Reply::File(f) if !screen.keeps_files() => {
                 copy(s, &mut tokio::io::sink(), f.size).await?;
                 received += 1;

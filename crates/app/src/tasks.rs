@@ -19,6 +19,7 @@ use usync_core::{
     clock,
     config::{read_json, write_json},
     lang::t,
+    protocol::Step,
     Fingerprint, Peer,
 };
 use usync_jobs::{
@@ -63,6 +64,19 @@ struct Saved {
     /// Work for Claude Code instead of a command.
     #[serde(default)]
     shift: Option<Request>,
+    /// A look at the project in steps, for [`crate::review`].
+    #[serde(default)]
+    steps: Vec<Step>,
+}
+
+/// How a look at a project has ended.
+pub struct Looked {
+    /// What the files were like, see [`Sent::key`].
+    pub key: Option<String>,
+    pub codes: Vec<i32>,
+    pub lines: Vec<String>,
+    pub left_out: Vec<String>,
+    pub error: Option<String>,
 }
 
 /// A shift, as people see it.
@@ -106,6 +120,7 @@ struct Task {
     saved: Saved,
     view: View,
     lines: VecDeque<String>,
+    codes: Vec<i32>,
     changed: Arc<Notify>,
 }
 
@@ -123,12 +138,15 @@ impl Task {
             started: true,
             stopped: false,
             shift: None,
+            steps: vec![],
         };
-        Self { saved, view, lines: VecDeque::new(), changed: Default::default() }
+        Self { saved, view, lines: VecDeque::new(), codes: vec![], changed: Default::default() }
     }
 
     fn add(&mut self, line: String) {
-        if self.lines.len() >= MAX_LINES {
+        // The first step may be the one that failed.
+        let most = if self.saved.steps.is_empty() { MAX_LINES } else { MAX_LINES * 10 };
+        if self.lines.len() >= most {
             self.lines.pop_front();
         }
         self.lines.push_back(line);
@@ -264,6 +282,7 @@ impl Screen for Output<'_> {
                 format!("{}: {}", t("Not sent, because it looks like a password", "Neposlalo sa, lebo to vyzerá ako heslo"), files.join(", "))
             }
             Note::Kept { file, other } => format!("{file}: {} {other}", t("changed here too, the other version is", "zmenený aj tu, druhá verzia je")),
+            Note::Steps(codes) => return self.tasks.with(self.id, |t| t.codes = codes.to_vec()),
             Note::Received(n) => format!("{}: {n}", t("Changed files that came back", "Zmenené súbory, ktoré sa vrátili")),
         };
         self.lines.end(|line, replace| self.tasks.push(self.id, line, replace));
@@ -327,6 +346,7 @@ impl Tasks {
             started: false,
             stopped: false,
             shift: None,
+            steps: vec![],
         };
         std::fs::create_dir_all(self.folder())?;
         write_json(&self.file(&id), &saved)?;
@@ -338,6 +358,58 @@ impl Tasks {
         })?;
         self.begin(saved);
         Ok(id)
+    }
+
+    /// Only looks at a project, step by step. Nothing comes back but the output,
+    /// and people do not see it among their tasks.
+    pub fn look(self: &Arc<Self>, peer: &Peer, dir: &Path, steps: Vec<Step>) -> Result<String> {
+        ensure!(dir.is_absolute() && dir.is_dir(), "FOLDER_GONE: {} is not a folder", dir.display());
+        ensure!(!steps.is_empty(), "NO_COMMAND");
+        let same = |v: &View| v.shift.is_none() && v.state.open() && v.dir.as_os_str().eq_ignore_ascii_case(dir);
+        ensure!(!self.views().iter().any(same), "PROJECT_BUSY");
+        let id = new_id()?;
+        let saved = Saved {
+            id: id.clone(),
+            peer: peer.fingerprint,
+            dir: dir.into(),
+            line: "check".into(),
+            created: clock::now_ms(),
+            sent: None,
+            started: false,
+            stopped: false,
+            shift: None,
+            steps,
+        };
+        std::fs::create_dir_all(self.folder())?;
+        write_json(&self.file(&id), &saved)?;
+        self.begin(saved);
+        Ok(id)
+    }
+
+    /// Whether the other PC has it, so that this one may go to sleep.
+    pub fn handed(&self, id: &str) -> bool {
+        self.list.lock().unwrap().iter().any(|t| t.saved.id == id && t.view.handed)
+    }
+
+    /// The end of such a look, once. `Err` with something in it means that there
+    /// is none yet, and an empty one that nobody knows about it.
+    pub fn looked(&self, id: &str) -> Result<Looked, Option<()>> {
+        let out = {
+            let list = self.list.lock().unwrap();
+            let t = list.iter().find(|t| t.saved.id == id).ok_or(None)?;
+            if t.view.state.open() {
+                return Err(Some(()));
+            }
+            Looked {
+                key: t.saved.sent.as_ref().map(Sent::key),
+                codes: t.codes.clone(),
+                lines: t.lines.iter().cloned().collect(),
+                left_out: t.view.left_out.clone(),
+                error: t.view.error.clone().or_else(|| (t.view.state == State::Stopped).then(|| "CANCELLED".into())),
+            }
+        };
+        self.forget(id);
+        Ok(out)
     }
 
     /// Hands work over to Claude Code on the other PC. It is packed as it is now,
@@ -364,6 +436,7 @@ impl Tasks {
             started: false,
             stopped: false,
             shift: Some(request),
+            steps: vec![],
         };
         std::fs::create_dir_all(self.folder())?;
         write_json(&self.file(&id), &saved)?;
@@ -395,10 +468,10 @@ impl Tasks {
         {
             let mut list = self.list.lock().unwrap();
             list.retain(|t| t.saved.id != id);
-            if let (true, Some(i)) = (list.len() >= HISTORY, list.iter().position(|t| !t.view.state.open())) {
+            if let (true, Some(i)) = (list.len() >= HISTORY, list.iter().position(|t| !t.view.state.open() && t.saved.steps.is_empty())) {
                 list.remove(i);
             }
-            list.push(Task { saved, view, lines: VecDeque::new(), changed: changed.clone() });
+            list.push(Task { saved, view, lines: VecDeque::new(), codes: vec![], changed: changed.clone() });
         }
         let me = self.clone();
         tokio::spawn(async move {
@@ -612,7 +685,8 @@ impl Tasks {
                         Some(_) => run::prepare_shift(&self.parcel(id), &saved.line).await?,
                         None => {
                             let secrets = self.hub.home.config()?.may_send_secrets(&saved.dir);
-                            run::prepare(&saved.dir, &saved.line, &[], secrets).await?
+                            let sent = run::prepare(&saved.dir, &saved.line, &[], secrets).await?;
+                            if saved.steps.is_empty() { sent } else { sent.looking(saved.steps.clone()) }
                         }
                     };
                     // Before it starts: the answer could get lost.
@@ -671,9 +745,9 @@ impl Tasks {
         });
     }
 
-    /// Newest first.
+    /// What people have started, newest first.
     pub fn views(&self) -> Vec<View> {
-        self.list.lock().unwrap().iter().rev().map(|t| t.view.clone()).collect()
+        self.list.lock().unwrap().iter().rev().filter(|t| t.saved.steps.is_empty()).map(|t| t.view.clone()).collect()
     }
 
     pub fn output(&self, id: &str) -> Vec<String> {
@@ -684,7 +758,8 @@ impl Tasks {
 
     /// Ends the command, also on the other PC, even if that one is off now.
     pub fn stop(&self, id: &str) -> Result<()> {
-        if self.views().iter().any(|v| v.id == id && v.state.open()) {
+        let open = self.list.lock().unwrap().iter().any(|t| t.saved.id == id && t.view.state.open());
+        if open {
             self.save(id, |s| s.stopped = true)?;
             self.with(id, |t| {
                 t.view.stopping = true;

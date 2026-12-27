@@ -13,6 +13,16 @@ use usync_core::{job::Group, secret, sysinfo, Home};
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
 const MAX_PROCESSES: u32 = 1000;
 
+/// Everything that runs for other PCs, together. A quarter of the memory always
+/// stays for Windows and for people, however many commands run.
+fn together() -> Result<&'static Group> {
+    static ALL: OnceLock<Group> = OnceLock::new();
+    if ALL.get().is_none() {
+        let _ = ALL.set(Group::limited((sysinfo::ram_total() / 4 * 3) as usize, MAX_PROCESSES * 4)?);
+    }
+    ALL.get().context("no group")
+}
+
 pub(crate) enum Work {
     /// For cmd.exe.
     Line(String),
@@ -121,12 +131,13 @@ impl Running {
             c.spawn().context("starting the command")?
             // Dropping the command closes our copies of the pipe's writing end.
         };
-        // Holds everything the command starts, so nothing outlives it. A quarter
-        // of the memory always stays for Windows and for people.
+        // Holds everything the command starts, so nothing outlives it.
         let group = Group::limited((sysinfo::ram_total() / 4 * 3) as usize, MAX_PROCESSES)?;
+        let all = together()?;
         if let Some(h) = child.raw_handle() {
-            // Fails only if the command has already ended.
-            let _ = group.add(h);
+            // Fails only if the command has already ended. The larger group has to
+            // be first, so that Windows puts the smaller one into it.
+            let _ = all.add(h).and_then(|()| group.add(h));
         }
         let (tx, output) = mpsc::channel::<Vec<u8>>(16);
         std::thread::spawn(move || {

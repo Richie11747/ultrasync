@@ -306,6 +306,7 @@ impl Screen for Terminal<'_> {
             Note::Sent { files, of, bytes } => eprintln!("usync: {} (sent {files} of {of} files, {:.1} MB)", self.0, bytes as f64 / 1e6),
             Note::Held(files) => eprintln!("usync: not sent, because it looks like a password: {}. You can allow it for this project in the window of UltraSync.", files.join(", ")),
             Note::Kept { file, other } => eprintln!("usync: {file} was also changed here, saving the other version as {other}"),
+            Note::Steps(_) => {}
             Note::Received(n) => eprintln!("usync: {n} changed files received"),
         }
     }

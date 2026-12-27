@@ -178,6 +178,49 @@ mod tests {
     }
 
     #[test]
+    fn groups_in_a_group_share_its_memory() {
+        const ASK: &str = "USYNC_TEST_SHARE";
+        if std::env::var_os(ASK).is_some() {
+            let _ = std::io::stdin().read(&mut [0]);
+            let mut much = Vec::<u8>::new();
+            if std::hint::black_box(&mut much).try_reserve_exact(300 << 20).is_err() {
+                std::process::exit(7);
+            }
+            std::io::stdout().write_all(b"<got>").unwrap();
+            std::io::stdout().flush().unwrap();
+            // Keeps it until nobody needs it any more.
+            let _ = std::io::stdin().read(&mut [0]);
+            std::process::exit(0);
+        }
+        let all = Group::limited(500 << 20, 20).unwrap();
+        let start = || {
+            let me = ["job::tests::groups_in_a_group_share_its_memory", "--exact"];
+            let mut c = command(std::env::current_exe().unwrap()).args(me).env(ASK, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let own = Group::limited(500 << 20, 10).unwrap();
+            all.add(c.as_raw_handle()).unwrap();
+            own.add(c.as_raw_handle()).unwrap();
+            c.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+            (c, own)
+        };
+        let (mut first, own) = start();
+        let mut said = vec![];
+        let mut out = first.stdout.take().unwrap();
+        while !said.ends_with(b"<got>") {
+            let mut b = [0];
+            assert_eq!(out.read(&mut b).unwrap(), 1, "the first one got nothing");
+            said.push(b[0]);
+        }
+        let (mut second, _own) = start();
+        assert_eq!(second.wait().unwrap().code(), Some(7), "both together took more than allowed");
+        // The one group ends without the other.
+        drop(own);
+        first.wait().unwrap();
+        let (mut third, _own) = start();
+        drop(third.stdin.take());
+        assert_eq!(third.wait().unwrap().code(), Some(0), "the memory did not come back");
+    }
+
+    #[test]
     fn a_group_cannot_take_more_memory_than_allowed() {
         const ASK: &str = "USYNC_TEST_MEMORY";
         if std::env::var_os(ASK).is_some() {

@@ -43,6 +43,10 @@ fn work_goes_on_while_both_pcs_come_and_go() {
     assert_eq!(task(&s, &first)["line"], "Finish it");
     assert_eq!((&task(&s, &second)["shift"]["answers"], &task(&s, &second)["last"]), (&json!(false), &json!("")));
     assert!(laptop.ask(json!({ "do": "shift_adopt", "id": first })).is_err());
+    // A command does not wait for the shift, which would take all night.
+    let command = laptop.ask(json!({ "do": "run", "dir": project, "command": "echo meanwhile" })).unwrap();
+    let s = laptop.until("a command beside the shift", |s| task(s, &command)["state"] == "done");
+    assert_eq!((&task(&s, &first)["state"], &task(&s, &second)["last"]), (&json!("running"), &json!("")));
 
     // The laptop is closed, then the desktop loses power and starts again.
     laptop.kill();
@@ -78,6 +82,6 @@ fn work_goes_on_while_both_pcs_come_and_go() {
     laptop.ask(json!({ "do": "shift_discard", "id": first })).unwrap();
     assert_eq!(git(&project, &["branch", "--format=%(refname:short)"]), "main");
     // Nothing of the project or the session is left on the other PC, only its copy for the next time.
-    let left: Vec<_> = fs::read_dir(desktop.home.path().join("workspaces")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("files").exists()).collect();
+    let left: Vec<_> = fs::read_dir(desktop.home.path().join("workspaces")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("files").exists() && !p.join("files/a.txt").exists()).collect();
     assert!(left.is_empty(), "{left:?}");
 }

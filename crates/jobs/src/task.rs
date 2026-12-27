@@ -1,9 +1,10 @@
-//! Commands and shifts that go on without the client, one after the other. Each
+//! Commands and shifts that go on without the client: one command and one shift
+//! at a time, because a shift mostly waits for answers of Claude. Each
 //! project has at most one, whose result waits in the project's workspace until
 //! it is fetched or dropped. After a restart, those that can go on do so.
 use crate::{
     project::{Files, Stamps},
-    run::{busy, receive_back, send_back, send_output, Screen, Sent},
+    run::{busy, receive_back, remember, send_back, send_output, Screen, Sent},
     shift,
     worker::{Event, Running, Work},
     Wire,
@@ -24,7 +25,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use usync_core::{
-    protocol::{OpenKind, Reply, TaskInfo, TaskState, HEARTBEAT_LIMIT},
+    protocol::{OpenKind, Reply, Run, Step, TaskInfo, TaskState, HEARTBEAT_LIMIT},
     Home, Peer,
 };
 use usync_net::{client::Way, frame};
@@ -50,6 +51,14 @@ struct Task {
     begun: bool,
     #[serde(default)]
     shift: bool,
+    /// See [`Run`].
+    #[serde(default)]
+    steps: Vec<Step>,
+    #[serde(default)]
+    quiet: bool,
+    /// Exit codes of the steps that have ended.
+    #[serde(default)]
+    codes: Vec<i32>,
     code: Option<i32>,
 }
 
@@ -64,10 +73,13 @@ fn running(id: &str) -> Option<Arc<Notify>> {
     RUNNING.lock().unwrap().get(id).cloned()
 }
 
-/// Who may run now on this PC. The one who asks first gets it first.
-fn turns(home: &Home) -> Arc<Semaphore> {
-    static TURNS: LazyLock<Mutex<HashMap<PathBuf, Arc<Semaphore>>>> = LazyLock::new(Default::default);
-    TURNS.lock().unwrap().entry(home.path().into()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
+type Turns = HashMap<(PathBuf, bool), Arc<Semaphore>>;
+
+/// Who may run now on this PC. The one who asks first gets it first. Shifts have
+/// a turn of their own; two at once would share one copy of a project.
+fn turns(home: &Home, shift: bool) -> Arc<Semaphore> {
+    static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Default::default);
+    TURNS.lock().unwrap().entry((home.path().into(), shift)).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
 }
 
 fn now() -> u64 {
@@ -104,10 +116,10 @@ pub(crate) fn ensure_collected(base: &Path) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn start(home: &Home, base: &Path, lock: fs::File, id: String, line: String, shift: bool, get: Vec<String>, files: Files, stamps: Stamps) -> Result<()> {
+pub(crate) fn start(home: &Home, base: &Path, lock: fs::File, id: String, run: Run, files: Files, stamps: Stamps) -> Result<()> {
     ensure!(id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && find(home, &id).is_err(), "bad task number");
-    let task = Task { id, line, get, files, stamps, started: now(), begun: false, shift, code: None };
+    let Run { line, get, shift, steps, quiet, .. } = run;
+    let task = Task { id, line, get, files, stamps, started: now(), begun: false, shift, steps, quiet, codes: vec![], code: None };
     fs::File::create(base.join("task.log"))?;
     save(base, &task)?;
     begin(home.clone(), base.to_path_buf(), lock, task);
@@ -115,13 +127,13 @@ pub(crate) fn start(home: &Home, base: &Path, lock: fs::File, id: String, line: 
 }
 
 /// Goes on with the tasks that a restart has interrupted: those that waited for
-/// their turn, and shifts, which know what they have done. A command could do
-/// harm when run twice, so it stays interrupted.
+/// their turn, and shifts, which know what they have done. A quiet task starts
+/// again. Another command could do harm when run twice, so it stays interrupted.
 pub fn resume(home: &Home) -> Result<()> {
     let mut old = all(home)?;
     old.reverse();
     for (base, task) in old {
-        if task.code.is_none() && (task.shift || !task.begun) && running(&task.id).is_none() {
+        if task.code.is_none() && (task.shift || task.quiet || !task.begun) && running(&task.id).is_none() {
             begin(home.clone(), base.clone(), lock(&base)?, task);
         }
     }
@@ -135,10 +147,15 @@ fn begin(home: Home, base: PathBuf, lock: fs::File, mut task: Task) {
     println!("task {} came: {}", task.id, task.line);
     tokio::spawn(async move {
         let work = async {
-            let _turn = turns(&home).acquire_owned().await?;
+            let _turn = turns(&home, task.shift).acquire_owned().await?;
+            if task.quiet {
+                // Whatever an earlier start has said comes again.
+                fs::File::create(base.join("task.log"))?;
+                task.codes.clear();
+            }
             task.begun = true;
             save(&base, &task)?;
-            run(&home, &base, &task).await
+            run(&home, &base, &mut task).await
         };
         let code = tokio::select! {
             r = work => Some(r.unwrap_or_else(|e| {
@@ -168,10 +185,31 @@ fn log(base: &Path) -> Result<fs::File> {
     Ok(fs::File::options().create(true).append(true).open(base.join("task.log"))?)
 }
 
-async fn run(home: &Home, base: &Path, task: &Task) -> Result<i32> {
+/// Stands in the output before each step, so that the client can take it apart.
+pub fn heading(step: usize, of: usize) -> String {
+    format!("» usync {}/{of}", step + 1)
+}
+
+/// Returns the exit code, the first bad one if there are steps.
+async fn run(home: &Home, base: &Path, task: &mut Task) -> Result<i32> {
+    if task.steps.is_empty() {
+        let work = if task.shift { Work::Shift { copies: home.work()?.join(COPIES) } } else { Work::Line(task.line.clone()) };
+        return one(home, base, work).await;
+    }
+    for (i, step) in task.steps.iter().enumerate() {
+        writeln!(log(base)?, "\n{}", heading(i, task.steps.len()))?;
+        let code = one(home, base, Work::Line(step.line.clone())).await?;
+        task.codes.push(code);
+        if code != 0 && step.needed {
+            break;
+        }
+    }
+    Ok(task.codes.iter().copied().find(|c| *c != 0).unwrap_or(0))
+}
+
+async fn one(home: &Home, base: &Path, work: Work) -> Result<i32> {
     let mut log = log(base)?;
     let mut written = log.metadata()?.len();
-    let work = if task.shift { Work::Shift { copies: home.work()?.join(COPIES) } } else { Work::Line(task.line.clone()) };
     let mut command = Running::start(home, work, &base.join("files"))?;
     let read = async {
         loop {
@@ -195,6 +233,13 @@ async fn run(home: &Home, base: &Path, task: &Task) -> Result<i32> {
 }
 
 fn forget(base: &Path, task: &Task) -> Result<()> {
+    if task.quiet {
+        // What it has made in the project must not look like the work of the next
+        // command. It is removed before that one.
+        if let Err(e) = remember(base, &task.files, &task.stamps) {
+            eprintln!("task {}: {e:#}", task.id);
+        }
+    }
     fs::remove_file(base.join("task.json"))?;
     let _ = fs::remove_file(base.join("task.log"));
     if task.shift {
@@ -245,6 +290,22 @@ pub(crate) fn list(home: &Home) -> Result<Vec<TaskInfo>> {
 
 pub(crate) async fn cancel(home: &Home, id: &str) -> Result<()> {
     let (base, _) = find(home, id)?;
+    end(&base, id).await
+}
+
+/// Quiet tasks leave when other work comes: always the one in the same project,
+/// and with `all` also those elsewhere, which would make it wait for its turn.
+pub(crate) async fn make_way(home: &Home, base: &Path, all: bool) -> Result<()> {
+    for (b, t) in self::all(home)? {
+        if t.quiet && (b == base || all && t.code.is_none()) {
+            println!("task {} makes way", t.id);
+            end(&b, &t.id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn end(base: &Path, id: &str) -> Result<()> {
     if let Some(stop) = running(id) {
         stop.notify_one();
         for _ in 0..100 {
@@ -254,10 +315,19 @@ pub(crate) async fn cancel(home: &Home, id: &str) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    let _lock = lock(&base)?;
+    // Someone who followed it may still hold it for a moment.
+    let mut held = lock(base);
+    for _ in 0..50 {
+        if held.is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+        held = lock(base);
+    }
+    let _lock = held?;
     // It may have ended by itself just before.
-    if let Some(t) = load(&base)?.filter(|t| t.id == id) {
-        forget(&base, &t)?;
+    if let Some(t) = load(base)?.filter(|t| t.id == id) {
+        forget(base, &t)?;
     }
     Ok(())
 }
@@ -297,7 +367,8 @@ pub(crate) async fn result(home: &Home, s: &mut dyn Wire, id: &str) -> Result<()
     if task.code.is_none() {
         send_output(s, b"\n[usync: interrupted, because usync or the PC was stopped]\n").await?;
     }
-    send_back(s, &base, &task.files, task.stamps.clone(), &task.get, task.code.unwrap_or(1)).await?;
+    let end = Reply::Exit { code: task.code.unwrap_or(1), steps: task.codes.clone() };
+    send_back(s, &base, &task.files, task.stamps.clone(), &task.get, end, task.quiet).await?;
     // Only now is the result safe on the other PC.
     timeout(HEARTBEAT_LIMIT * 5, s.read_u8()).await.context("the result was not confirmed")??;
     forget(&base, &task)?;
@@ -315,6 +386,7 @@ pub async fn there(way: Way<'_>, peer: &Peer) -> Result<Vec<TaskInfo>> {
 
 /// Follows a task from its first output to the end and brings back its files.
 /// Returns the exit code, and whether the other PC knows that we have it all.
+/// The codes of steps go to the screen.
 pub async fn fetch(way: Way<'_>, peer: &Peer, id: &str, sent: &Sent, screen: &mut impl Screen) -> Result<(i32, bool)> {
     let (mut s, _) = way.open(peer, OpenKind::Result { task: id.into() }).await?;
     let code = receive_back(&mut s, sent, screen).await?;

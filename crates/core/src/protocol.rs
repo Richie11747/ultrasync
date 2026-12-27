@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Raised on every incompatible change. Both devices must run the same one.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Upper bound of one JSON frame, so a peer cannot make us allocate freely.
 pub const MAX_FRAME: u32 = 64 * 1024;
@@ -204,6 +204,19 @@ pub struct Run {
     /// The files are a packed shift of Claude Code instead of a project, and
     /// `line` is only its title.
     pub shift: bool,
+    /// Commands to run one after the other instead of `line`, which is then only
+    /// a title. Only a background task has them.
+    pub steps: Vec<Step>,
+    /// Only the output matters. No file comes back, and any other work goes
+    /// first: it ends this task, which then has to be started again.
+    pub quiet: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub line: String,
+    /// The steps after it make no sense when it fails. Otherwise they still run.
+    pub needed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -223,7 +236,9 @@ pub enum Reply {
     /// Numbers of files in the order the client listed them.
     Need(Vec<u32>),
     Output { bytes: u64 },
-    Exit { code: i32 },
+    /// With `steps`, their exit codes are here too, and `code` is the first one
+    /// that is not 0. Steps that did not run are missing at the end.
+    Exit { code: i32, steps: Vec<i32> },
     File(FileInfo),
     Tasks(Vec<TaskInfo>),
     Error(String),
