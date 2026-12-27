@@ -69,6 +69,11 @@ packages, typecheck, lint, format, tests and build took 533 s together the first
 Two tests ran out of their 30 s there, so the window now says when a slower PC may be
 the only reason. The project was the same afterwards, also for git.
 
+Claude Code repaired a small project with one wrong number in 27 s, in a branch of its
+own, and the check after taking it over was fine. Backups of four real projects (26 to
+138 commits, 0.2 to 4.7 MB) were ready 3 to 5 s after adding them. Clones of them had
+all branches, tags and unfinished files.
+
 ## Two real PCs
 
 So far only this: a desktop with an i5-6400 (4 cores, 8 GB, still with version 0.6.0)

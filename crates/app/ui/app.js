@@ -111,6 +111,7 @@ function explain(e) {
     ["BAD_ADDRESS", L("Write an address like 192.168.0.20.", "Napíš adresu v tvare 192.168.0.20.")],
     ["PATH_ROOT", L("A whole disk cannot be shared. Choose a folder on it.", "Celý disk sa zdieľať nedá. Vyber priečinok na ňom.")],
     ["PATH_SYSTEM", L("This folder belongs to Windows or programs. Choose one with your files.", "Tento priečinok patrí Windowsu alebo programom. Vyber taký, kde sú tvoje súbory.")],
+    ["ALREADY_ADDED", L("This project is already here.", "Tento projekt tu už je.")],
     ["PATH_OVERLAP", L("This folder is already shared, or contains a shared one.", "Tento priečinok sa už zdieľa alebo v sebe zdieľaný priečinok obsahuje.")],
     ["FOLDER_MISSING", L("The folder is missing or was replaced. If it is on an external disk, connect it. Nothing was deleted on the other PC.", "Priečinok chýba alebo je vymenený. Ak je na externom disku, pripoj ho. Na druhom PC sa nič nezmazalo.")],
     ["FOLDER_PAUSED", L("Paused on the other PC.", "Na druhom PC je to pozastavené.")],
@@ -429,7 +430,8 @@ function reviewState(r) {
 function backupLine(r) {
   const p = other(), b = r.backed;
   if (!r.backup) return;
-  if (r.backup_error) return html`<p class="small state bad wide">${L("Backup:", "Záloha:")} ${explain(r.backup_error)}</p>`;
+  const names = r.backup_error?.split("SECRET_IN_GIT: ")[1];
+  if (r.backup_error) return html`<div class="row"><p class="small state bad wide">${L("Backup:", "Záloha:")} ${explain(r.backup_error)}</p>${names && html`<button class="btn plain small" ${act("secrets_ask", { dir: r.dir, names: names.split(", ") })}>${L("Allow", "Povoliť")}</button>`}</div>`;
   if (!b) return html`<p class="small soft">${L("The backup is just being made.", "Záloha sa práve robí.")}</p>`;
   return html`<p class="small ${b.there ? "soft" : "state warn wide"}">${b.there ? L(`The backup with git is on ${p.name}, last change ${ago(b.at)}.`, `Záloha s gitom je na ${p.name}, posledná zmena ${ago(b.at)}.`) : L(`The backup has not reached ${p.name} yet.`, `Záloha ešte nie je na ${p.name}.`)}${b.left_out.length > 0 && L(` Left out: ${b.left_out.join(", ")}.`, ` Vynechané: ${b.left_out.join(", ")}.`)}</p>`;
 }

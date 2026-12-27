@@ -132,4 +132,19 @@ fn a_project_is_checked_repaired_and_backed_up() {
     assert_eq!(codes(&s), [Some(0), Some(0)]);
     laptop.ask(json!({ "do": "review_remove", "dir": project })).unwrap();
     assert_eq!(laptop.ask(json!({ "do": "state" })).unwrap()["review"], json!([]));
+
+    // A password in git stops the backup, until someone allows it.
+    let open = dir.join("open");
+    fs::create_dir(&open).unwrap();
+    git(&open, &["init", "-q", "-b", "main"]);
+    fs::write(open.join(".env"), "PASSWORD=1").unwrap();
+    git(&open, &["add", "-A"]);
+    git(&open, &["-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qm", "first"]);
+    laptop.ask(json!({ "do": "review_add", "dir": open })).unwrap();
+    let last = |s: &Value| s["review"].as_array().unwrap().last().unwrap().clone();
+    let s = laptop.until("the refusal", |s| last(s)["backup_error"].is_string());
+    assert!(last(&s)["backup_error"].as_str().unwrap().contains("SECRET_IN_GIT: .env"), "{s:#}");
+    laptop.ask(json!({ "do": "secrets", "dir": open, "allow": true })).unwrap();
+    let s = laptop.until("the allowed backup", |s| !last(s)["backed"].is_null());
+    assert_eq!(last(&s)["backup_error"], json!(null));
 }

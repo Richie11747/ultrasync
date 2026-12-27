@@ -382,12 +382,14 @@ impl App {
             }
             Secrets { dir, allow } => {
                 let dir = if allow { snapshot::root(&dir).unwrap_or(dir) } else { dir };
+                let changed = dir.clone();
                 self.hub.home.change_config(|c| {
                     c.secrets_from.retain(|p| *p != dir);
                     if allow {
                         c.secrets_from.push(dir);
                     }
                 })?;
+                self.review.again(&changed);
             }
             ShiftChanges { id } => {
                 let tasks = self.tasks.clone();

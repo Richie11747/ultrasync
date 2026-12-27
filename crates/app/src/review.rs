@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
@@ -109,6 +112,8 @@ pub struct Review {
     tasks: Arc<Tasks>,
     list: Mutex<Vec<Project>>,
     now: Mutex<HashMap<PathBuf, Now>>,
+    /// Someone has just changed what should be done, so look without a pause.
+    soon: AtomicBool,
 }
 
 /// The folder with copies of projects. The other PC gets it as a shared one.
@@ -168,7 +173,7 @@ impl Review {
             eprintln!("{e:#}");
             None
         });
-        Arc::new(Self { hub, tasks, list: Mutex::new(list.unwrap_or_default()), now: Default::default() })
+        Arc::new(Self { hub, tasks, list: Mutex::new(list.unwrap_or_default()), now: Default::default(), soon: Default::default() })
     }
 
     /// Changes one project and saves all of them.
@@ -193,7 +198,7 @@ impl Review {
         ensure!(git || !steps.is_empty(), "NOT_PROJECT: there is neither git nor package.json in this folder");
         let all = {
             let mut list = self.list.lock().unwrap();
-            ensure!(!list.iter().any(|p| same(&p.dir, dir)), "PATH_OVERLAP: already there");
+            ensure!(!list.iter().any(|p| same(&p.dir, dir)), "ALREADY_ADDED: this project is already here");
             let base = dir.file_name().context("NOT_PROJECT: this is a whole disk")?.to_string_lossy().into_owned();
             let taken = |f: &str| list.iter().any(|p| p.file.eq_ignore_ascii_case(f));
             let file = (1..).map(|i| if i == 1 { format!("{base}.bundle") } else { format!("{base}-{i}.bundle") }).find(|f| !taken(f)).context("no name")?;
@@ -201,7 +206,17 @@ impl Review {
             list.push(new);
             list.clone()
         };
-        write_json(&self.hub.home.path().join("review.json"), &all)
+        write_json(&self.hub.home.path().join("review.json"), &all)?;
+        self.soon.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Tries at once what was refused in this folder, because something was allowed or changed.
+    pub fn again(&self, dir: &Path) {
+        for (_, n) in self.now.lock().unwrap().iter_mut().filter(|(d, _)| d.starts_with(dir) || dir.starts_with(d)) {
+            (n.not_before, n.backup_tried) = (None, None);
+        }
+        self.soon.store(true, Ordering::Relaxed);
     }
 
     /// Copies that are already on the other PC stay there.
@@ -230,9 +245,7 @@ impl Review {
             (p.steps, p.auto, p.backup) = (steps, auto, backup);
             p.backup_error = None;
         })?;
-        if let Some(n) = self.now.lock().unwrap().get_mut(dir) {
-            (n.not_before, n.backup_tried) = (None, None);
-        }
+        self.again(dir);
         Ok(())
     }
 
@@ -433,16 +446,17 @@ impl Review {
             if let Err(e) = self.collect() {
                 eprintln!("checks: {e:#}");
             }
-            if Instant::now() < next {
+            if !self.soon.swap(false, Ordering::Relaxed) && Instant::now() < next {
                 continue;
             }
             let mut looking = Duration::ZERO;
             for p in self.all() {
                 let (me, project) = (self.clone(), p.clone());
                 let work = move || {
-                    let begin = Instant::now();
+                    let (first, begin) = (!me.now.lock().unwrap().contains_key(&project.dir), Instant::now());
                     me.look(&project.dir)?;
-                    let took = begin.elapsed();
+                    // The first look reads every file, the later ones only what has changed.
+                    let took = if first { Duration::ZERO } else { begin.elapsed() };
                     if project.error.as_ref().is_some_and(|e| e.contains("FOLDER_GONE")) {
                         me.change(&project.dir, |p| p.error = None)?;
                     }
