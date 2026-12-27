@@ -5,6 +5,7 @@ use crate::{
     ahead::{Ahead, Said},
     care::Care,
     claude_code, doctor,
+    review::{Choice, Review},
     tasks::Tasks,
     tools::{self, Shortcut},
     update,
@@ -61,6 +62,7 @@ pub struct App {
     care: Arc<Care>,
     tasks: Arc<Tasks>,
     ahead: Arc<Ahead>,
+    review: Arc<Review>,
     silent: Option<Mutex<Silent>>,
     pairing: Pairing,
     key: String,
@@ -77,8 +79,10 @@ impl App {
         let mut b = [0; 32];
         getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
         let care = Care::new(hub.clone(), programs::mine);
+        let tasks = Tasks::new(hub.clone(), care.clone());
         Ok(Arc::new(Self {
-            tasks: Tasks::new(hub.clone(), care.clone()),
+            review: Review::new(hub.clone(), tasks.clone()),
+            tasks,
             ahead: Ahead::new(hub.clone(), care.clone(), sysinfo::on_battery),
             care,
             silent: silent.map(|on| Mutex::new(Silent { on, busy: false, error: None })),
@@ -107,6 +111,7 @@ impl App {
         self.tasks.resume();
         tokio::spawn(self.care.clone().run());
         tokio::spawn(self.ahead.clone().run());
+        tokio::spawn(self.review.clone().run());
         let home = self.hub.home.clone();
         tokio::task::spawn_blocking(move || claude_code::refresh(&home));
         tokio::spawn(self.clone().listen());
@@ -206,6 +211,7 @@ impl App {
             "transfers": hub.inbox.list(),
             "tasks": self.tasks.views(),
             "checks": self.ahead.views(),
+            "review": self.review.views(),
             "recent": c.recent,
             "dropped": [dropped.0, dropped.1, dropped.1.iter().any(|p| p.is_dir())],
         }))
@@ -409,6 +415,15 @@ impl App {
             CheckWait { dir, line, key } => return Ok(json!(self.ahead.wait(&dir, &line, &key).await?)),
             CheckDone { dir, line, key, here, waited, ready } => self.ahead.done(dir, line, key, here, waited, ready),
             ChecksForget => self.ahead.forget(),
+            ReviewAdd { dir } => self.review.add(&dir)?,
+            ReviewSet { dir, auto, backup, steps } => self.review.set(&dir, auto, backup, steps)?,
+            ReviewRemove { dir } => self.review.remove(&dir)?,
+            ReviewCheck { dir } => self.review.check(&dir).await?,
+            ReviewOutput { dir, step } => return Ok(json!(self.review.output(&dir, step)?)),
+            ReviewFix { dir } => {
+                let review = self.review.clone();
+                return Ok(json!(tokio::task::spawn_blocking(move || review.fix(&dir)).await??));
+            }
             Update => return Ok(json!(tokio::task::spawn_blocking(update::run).await??)),
         }
         Ok(Value::Null)
@@ -533,6 +548,13 @@ enum Action {
     CheckWait { dir: PathBuf, line: String, key: String },
     CheckDone { dir: PathBuf, line: String, key: String, here: Option<Said>, waited: u64, ready: bool },
     ChecksForget,
+    /// Projects that the other PC looks after, see `review`.
+    ReviewAdd { dir: PathBuf },
+    ReviewSet { dir: PathBuf, auto: bool, backup: bool, steps: Vec<Choice> },
+    ReviewRemove { dir: PathBuf },
+    ReviewCheck { dir: PathBuf },
+    ReviewOutput { dir: PathBuf, step: usize },
+    ReviewFix { dir: PathBuf },
     Update,
 }
 

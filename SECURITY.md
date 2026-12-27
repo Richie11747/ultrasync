@@ -33,6 +33,12 @@ UltraSync, or other devices at home. Limits that you should know:
 - The limits hold as long as Windows and its firewall do. They were tried on one PC so
   far, see [measurements](docs/measurements.md).
 
+The **big check** sends a project to the other PC by itself after changes, and its
+backup contains the whole git history. Files that look like passwords stay here, unless
+you allow them for the project. Only names of files are compared, and only in the last
+commit of each branch: a password deleted in an older commit still travels in the
+history. **Repair with Claude** gives Claude the output of the failed checks.
+
 What protects you from everyone else:
 
 - All traffic uses TLS 1.3. Each side accepts only the exact certificate pinned

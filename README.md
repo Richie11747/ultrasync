@@ -11,6 +11,9 @@ Joins two Windows PCs, also an older one, directly and without a cloud.
 - **The other PC works for you.** Builds, tests and other commands run there. You
   can turn this PC off meanwhile, and the changed files come back by themselves.
 
+- **It looks after your projects.** Ten minutes after your last change, the other PC
+  runs the tests and the build, and shows what failed. It also keeps a backup of the
+  project with its whole git history.
 - **A silent PC and night shifts (new, being tested).** A PC that nobody uses works
   without anyone logged in, and Claude Code goes on there while yours is closed.
 
@@ -67,6 +70,18 @@ folders such as `node_modules` and `target` are not copied, so the command may
 have to install dependencies first. The needed tools must be installed there.
 Commands cannot ask for input. If you edit a file while the command changes it
 too, yours is kept and the other one is saved as `.from-other-pc`.
+
+### The big check
+
+Add a project, and choose what to run: scripts from `package.json` or any command.
+The check waits until nobody has changed anything for 10 minutes, needs none of your
+Claude limit, and goes on when this PC is closed. Other work always goes first. It
+brings back only its output, never files. If something failed, **Repair with Claude**
+hands it over, and the repair comes back as a new branch.
+
+The backup holds all branches, tags, stashes and unfinished work of a git project in
+one file, which goes to the other PC at most once an hour. Files that look like
+passwords are left out. To get everything back: `git clone project.bundle`.
 
 ## In a terminal
 

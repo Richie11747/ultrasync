@@ -125,6 +125,8 @@ function explain(e) {
     ["WAKE_UNKNOWN", L("Connect to that PC once first, so that UltraSync learns its address.", "Najprv sa k tomu PC aspoň raz pripoj, aby UltraSync poznal jeho adresu.")],
     ["CANCELLED", L("Cancelled.", "Zrušené.")],
     ["NO_COMMAND", L("Write a command.", "Napíš príkaz.")],
+    ["NOT_PROJECT", L("There is neither git nor package.json in this folder. Choose the folder of a project.", "V tomto priečinku nie je git ani package.json. Vyber priečinok projektu.")],
+    ["MADE_WAY", L("Other work went first. The check starts again by itself.", "Prednosť dostala iná práca. Kontrola sa spustí znova sama.")],
     ["NOT_GIT", L("Claude's result comes back through git, and this folder is not a git project. Run git init and a first commit in it.", "Výsledok od Clauda sa vracia cez git a tento priečinok nie je git projekt. Spusti v ňom git init a sprav prvý commit.")],
     ["GIT_MISSING", L("Git is not installed.", "Git nie je nainštalovaný.")],
     ["GIT_SHALLOW", L("Only a part of the git history is here. Run git fetch --unshallow in the project.", "Je tu len časť histórie gitu. Spusti v projekte git fetch --unshallow.")],
@@ -406,10 +408,56 @@ function task(t) {
 /** Files that stayed here. Whether they may go is decided once per project. */
 const held = (t) => t.left_out.length > 0 && html`<div class="row"><p class="small state warn wide">${L("Not sent, because it looks like a password:", "Neposlalo sa, lebo to vyzerá ako heslo:")} ${t.left_out.join(", ")}</p>${!open(t) && html`<button class="btn plain small" ${act("secrets_ask", { dir: t.dir, names: t.left_out })}>${L("Allow", "Povoliť")}</button>`}</div>`;
 
+/* ---------- projects that the other PC looks after ---------- */
+
+const INSTALL = "npm ci";
+const stepName = (line) => (line === INSTALL ? L("Installing packages", "Inštalácia balíkov") : line.replace(/^npm run /, ""));
+const failedSteps = (r) => (r.checked?.steps ?? []).filter((s) => s.code);
+
+function reviewState(r) {
+  const p = other(), c = r.checked;
+  if (r.running) {
+    if (!r.running.handed) return ["work", p.online ? L("Handing over", "Odovzdávam") : L(`Waits for ${p.name}`, `Čaká na ${p.name}`)];
+    return ["work", p.online ? L("Being checked", "Kontroluje sa") : L("No connection", "Bez spojenia")];
+  }
+  if (!r.steps.some((s) => s.on)) return ["", L("Only the backup", "Iba záloha")];
+  if (!c) return ["", r.auto ? L("Waits until you finish", "Čaká, kým dorobíš") : L("Not checked yet", "Ešte neskontrolované")];
+  if (failedSteps(r).length) return ["bad", L("Something failed", "Niečo zlyhalo")];
+  return c.old ? ["", L("It was fine, changed since", "Bolo v poriadku, odvtedy zmenené")] : ["ok", L("All fine", "Všetko v poriadku")];
+}
+
+function backupLine(r) {
+  const p = other(), b = r.backed;
+  if (!r.backup) return;
+  if (r.backup_error) return html`<p class="small state bad wide">${L("Backup:", "Záloha:")} ${explain(r.backup_error)}</p>`;
+  if (!b) return html`<p class="small soft">${L("The backup is just being made.", "Záloha sa práve robí.")}</p>`;
+  return html`<p class="small ${b.there ? "soft" : "state warn wide"}">${b.there ? L(`The backup with git is on ${p.name}, last change ${ago(b.at)}.`, `Záloha s gitom je na ${p.name}, posledná zmena ${ago(b.at)}.`) : L(`The backup has not reached ${p.name} yet.`, `Záloha ešte nie je na ${p.name}.`)}${b.left_out.length > 0 && L(` Left out: ${b.left_out.join(", ")}.`, ` Vynechané: ${b.left_out.join(", ")}.`)}</p>`;
+}
+
+function reviewed(r) {
+  const p = other(), c = r.checked, bad = failedSteps(r).length > 0, claude = p.stats?.claude || !silent(p);
+  const chip = (s, i) => html`<button class="chip" ${act("review_open", { dir: r.dir, step: i })}><span class="state ${s.code == null ? "" : s.code ? "bad" : "ok"}">${stepName(s.line)}</span></button>`;
+  return html`<div class="stack" data-key="r${r.dir}"><div class="row"><div class="grow"><h3 class="cut" title="${r.dir}">${base(r.dir)}</h3>
+      <p class="soft small cut">${r.running?.handed ? L("You can close this PC.", "Laptop môžeš zavrieť.") : c ? L(`Checked ${ago(c.at)}`, `Skontrolované ${ago(c.at)}`) : r.auto ? L("The check starts after 10 minutes without a change.", "Kontrola začne po 10 minútach bez zmeny.") : r.dir}</p></div>${state(...reviewState(r))}
+      ${!r.running && r.steps.some((s) => s.on) && html`<button class="btn" ${act("review_check", { dir: r.dir })}>${L("Check now", "Skontrolovať teraz")}</button>`}
+      <button class="btn plain" ${act("review_options", { dir: r.dir })}>${L("Options", "Možnosti")}</button></div>
+    ${c && html`<div class="wrap">${c.steps.map(chip)}${bad && !r.running && (claude ? html`<button class="btn main" ${act("review_fix_ask", { dir: r.dir })}>${L("Repair with Claude", "Opraviť cez Clauda")}</button>` : html`<button class="btn" ${act("page", { page: "settings" })}>${L("Log Claude in for repairs", "Prihlásiť Clauda na opravy")}</button>`)}</div>`}
+    ${bad && c.left_out.length > 0 && html`<p class="small state warn wide">${L("These files were missing there, so a build can fail only because of them:", "Tieto súbory tam chýbali, build preto mohol zlyhať iba kvôli nim:")} ${c.left_out.join(", ")}</p>`}
+    ${r.error && html`<p class="small state warn wide">${explain(r.error)}</p>`}${backupLine(r)}</div>`;
+}
+
+function review() {
+  const p = other(), list = S.review;
+  if (p.stats && !p.stats.helper && !list.length) return;
+  const add = (main) => html`<button class="btn${main ? " main" : ""}" ${act("review_pick")}>${L("Add a project", "Pridať projekt")}</button>`;
+  return html`<section><div class="head"><h2>${L("Big check", "Veľká kontrola")}</h2>${list.length > 0 && add()}</div>
+    <div class="card rows">${list.length ? list.map(reviewed) : html`<div class="row"><p class="grow">${L(`When you finish working on a project, ${p.name} runs its tests and build, and keeps a backup with its git history.`, `Keď dorobíš na projekte, ${p.name} spustí jeho testy a build a drží jeho zálohu aj s históriou gitu.`)}</p>${add(true)}</div>`}</div></section>`;
+}
+
 /* ---------- pages ---------- */
 
 const pages = {
-  home: () => (S.peers.length ? html`${attention()}${S.peers.map(link)}${night()}${sending()}${folders()}${running()}` : welcome()),
+  home: () => (S.peers.length ? html`${attention()}${S.peers.map(link)}${night()}${review()}${sending()}${folders()}${running()}` : welcome()),
 
   settings() {
     const m = S.me, u = ui.update, c = ui.checks;
@@ -550,6 +598,24 @@ const dialogs = {
       <p class="soft small">${L("Claude works alone there. What you would have to approve is refused. It uses your usual limit.", "Claude tam pracuje sám. Čo by si musel schváliť, to sa zamietne. Čerpá z tvojho bežného limitu.")}</p>
       <div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button><button class="btn main" ${act("shift_start")}${chosen && !d.working ? "" : new Raw(" disabled")}>${d.working ? L("Packing…", "Balím…") : L("Hand over", "Odovzdať")}</button></div>`;
   },
+  step(d) {
+    const r = S.review.find((r) => r.dir === d.dir), s = r?.checked?.steps[d.step];
+    if (!s) return null;
+    return html`<div class="head"><h2 class="cut mono">${stepName(s.line)}</h2><button class="btn" ${act("close")}>${L("Close", "Zavrieť")}</button></div>
+      <div class="row small">${state(...(s.code == null ? ["", L("Did not run", "Nespustilo sa")] : s.code ? ["bad", L(`Failed, code ${s.code}`, `Zlyhalo, kód ${s.code}`)] : ["ok", L("Fine", "V poriadku")]))}<span class="grow"></span><span class="soft">${r.dir}</span></div>
+      <pre class="out" tabindex="0">${d.lines == null ? "" : d.lines.join("\n") || L("It said nothing.", "Nič nevypísalo.")}</pre>`;
+  },
+  review(d) {
+    const on = (name) => (d[name] ? new Raw(" checked") : "");
+    const box = (name, title, text) => html`<label data-key="${name}"><input type="checkbox" data-d="${name}"${on(name)}><span class="grow"><b class="cut line">${title}</b>${text && html`<span class="soft small">${text}</span>`}</span></label>`;
+    return html`<h2>${base(d.dir)}</h2>
+      <div class="choice">${box("auto", L("Check by itself", "Kontrolovať samo"), L("After 10 minutes without a change", "Po 10 minútach bez zmeny"))}
+        ${box("backup", L("Back up with git", "Zálohovať aj s gitom"), L("All branches and unfinished work, at most once an hour", "Všetky vetvy aj rozrobená práca, najviac raz za hodinu"))}</div>
+      <h3>${L("What to run", "Čo spustiť")}</h3>
+      <div class="choice picks">${d.steps.map((s, i) => box("s:" + i, html`<span class="mono">${s.line}</span>`))}
+        <span class="row tight" data-key="new"><input type="text" class="mono" data-d="more" value="${d.more ?? ""}" placeholder="npm run e2e" aria-label="${L("Another command", "Ďalší príkaz")}" spellcheck="false" data-enter="review_more"><button class="btn" ${act("review_more")}>${L("Add", "Pridať")}</button></span></div>
+      <div class="end"><button class="btn bad" ${act("review_remove_ask", { dir: d.dir })}>${L("Remove", "Odstrániť")}</button><span class="grow"></span><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button><button class="btn main" ${act("review_save")}>${L("Save", "Uložiť")}</button></div>`;
+  },
   changes(d) {
     const t = S.tasks.find((t) => t.id === d.id);
     if (!t) return null;
@@ -669,6 +735,39 @@ const actions = {
   async task_again({ id }) {
     const now = await go("task_again", { id });
     if (now) ui.dialog = { type: "task", id: now, wide: true };
+  },
+  async review_pick() {
+    const dir = await go("pick_folder");
+    if (typeof dir === "string" && (await go("review_add", { dir }))) actions.review_options({ dir });
+  },
+  review_options({ dir }) {
+    const r = S.review.find((r) => r.dir === dir);
+    if (!r) return;
+    ui.dialog = { type: "review", dir, auto: r.auto, backup: r.backup, steps: r.steps };
+    r.steps.forEach((s, i) => (ui.dialog["s:" + i] = s.on));
+  },
+  review_more() {
+    const d = ui.dialog, line = (d.more ?? "").trim();
+    if (!line) return;
+    d["s:" + d.steps.length] = true;
+    d.steps = [...d.steps, { line, on: true }];
+    d.more = "";
+  },
+  async review_save() {
+    const d = ui.dialog;
+    actions.review_more();
+    if (await go("review_set", { dir: d.dir, auto: !!d.auto, backup: !!d.backup, steps: d.steps.map((s, i) => ({ line: s.line, on: !!d["s:" + i] })) })) ui.dialog = null;
+  },
+  review_remove_ask({ dir }) {
+    ask(L(`Remove ${base(dir)}?`, `Odstrániť ${base(dir)}?`), L("It is no longer checked and backed up. The project and the last backup stay.", "Prestane sa kontrolovať a zálohovať. Projekt aj posledná záloha ostanú."), L("Remove", "Odstrániť"), () => go("review_remove", { dir }));
+  },
+  async review_open({ dir, step }) {
+    const d = (ui.dialog = { type: "step", dir, step, wide: true });
+    d.lines = await go("review_output", { dir, step });
+  },
+  review_fix_ask({ dir }) {
+    const names = failedSteps(S.review.find((r) => r.dir === dir)).map((s) => stepName(s.line)).join(", ");
+    ask(L("Let Claude repair it?", "Má to Claude opraviť?"), L(`Claude gets the project and the output of: ${names}. The repair comes as a new branch. It uses your usual limit.`, `Claude dostane projekt a výpis z: ${names}. Oprava príde ako nová vetva. Čerpá z tvojho bežného limitu.`), L("Repair", "Opraviť"), () => go("review_fix", { dir }, L("Handed over. The result appears under Night shift.", "Odovzdané. Výsledok sa ukáže v časti Nočná zmena.")), false);
   },
   task_open({ id }) { ui.dialog = { type: "task", id, wide: true }; },
   async shift_new() {

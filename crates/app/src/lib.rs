@@ -5,6 +5,8 @@ pub mod checks;
 mod claude_code;
 mod doctor;
 mod download;
+mod packages;
+mod review;
 mod server;
 mod tasks;
 pub mod tools;

@@ -68,6 +68,16 @@ pub fn is_check(dir: &Path, program: &str, words: &[String]) -> bool {
     }
 }
 
+/// Commands of a project that are worth running when nobody waits, the quick ones
+/// first.
+pub fn offered(dir: &Path) -> Vec<String> {
+    const NAMES: [&str; 9] = ["typecheck", "type-check", "check-types", "lint", "format:check", "check", "test", "test:unit", "build"];
+    let Some(scripts) = scripts(dir) else { return vec![] };
+    // One that watches files would never end.
+    let ends = |name: &&str| scripts.get(name).and_then(|s| s.as_str()).is_some_and(|s| !s.contains("watch") && !s.contains("no test specified"));
+    NAMES.into_iter().filter(ends).map(|n| format!("npm run {n}")).collect()
+}
+
 fn scripts(dir: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
     serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?.get("scripts").cloned()

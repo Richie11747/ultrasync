@@ -96,6 +96,29 @@ Claude tam pracuje sám a čo by si musel schváliť, to sa zamietne. Čerpá z 
 bežného limitu. Súbory, ktoré vyzerajú ako heslá (`.env`), sa neposielajú, kým to pre
 projekt nepovolíš.
 
+## Veľká kontrola a záloha projektov
+
+Keď dorobíš, druhý PC sám spustí testy a build. Limit Claude to nečerpá.
+
+1. V časti **Veľká kontrola** klikni na **Pridať projekt** a vyber jeho priečinok.
+2. Zaškrtni, čo sa má spúšťať, a klikni na **Uložiť**.
+3. Po 10 minútach bez zmeny sa kontrola spustí sama. Ak chceš laptop zavrieť skôr,
+   klikni na **Skontrolovať teraz** a počkaj, kým sa ukáže **Laptop môžeš zavrieť**.
+4. Zelená znamená, že je všetko v poriadku. Na červenú klikni a uvidíš, čo zlyhalo.
+   **Opraviť cez Clauda** chybu odovzdá Claudovi a oprava príde ako nová git vetva.
+
+Keď medzitým spustíš iný príkaz, kontrola sa preruší a neskôr začne znova. Súbory ako
+`.env` sa neposielajú, preto niektorý build môže zlyhať iba kvôli nim. Taký krok vypni
+v **Možnostiach**.
+
+**Záloha s gitom** obsahuje všetky vetvy, odložené (stash) aj rozrobené zmeny. Robí sa
+najviac raz za hodinu do priečinka `UltraSync backup` v tvojom profile a odtiaľ ide na
+druhý PC. Na tichom pomocníkovi je v `C:\ProgramData\UltraSync\files`. Obnova:
+
+    git clone "projekt.bundle" obnoveny-projekt
+
+Rozrobené zmeny sú potom vo vetve `origin/usync-backup/unfinished`.
+
 ## Claude Code
 
 Stiahni do `C:\usync` aj `usync.exe` a do súboru `CLAUDE.md` v projekte pridaj:

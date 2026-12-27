@@ -30,6 +30,9 @@ for a terminal. There is no master: whoever starts a task coordinates it.
   has the result. This PC keeps a note of the task on its disk and asks for the
   result whenever the other one is reachable. It chooses the number of the task
   itself, so a lost answer cannot start it twice.
+- **One command and one shift of Claude at a time.** A shift mostly waits for answers,
+  so a command beside it hardly slows it down. Two builds at once would only take turns
+  on an old PC. Everything together gets at most three quarters of the memory.
 - **A command from the terminal ends with its connection.** A coding agent that
   gives up must not leave something running.
 - **Job objects** make Windows end a command with everything it started.
@@ -80,6 +83,19 @@ A session of Claude Code is one file, so it can go on elsewhere. The project tra
 a git bundle made with a temporary index, which changes nothing in the project. The
 result comes back as a bundle too and becomes a new branch `usync/...`. The original
 session stays as it was, because the other PC works on a fork of it.
+
+## Projects that are looked after
+
+- **A big check is a task with steps** that runs only when nobody waits for anything.
+  Any other command ends it, and it starts again later. A step that fails does not stop
+  the others, except the installation of packages.
+- **Its result belongs to exact files.** Their hashes are remembered, so the same state
+  is never checked twice, and the window says when something has changed since.
+- **It never brings files back.** What it leaves in the copy is removed before the next
+  command there.
+- **A backup is one git bundle** in a folder shared in one direction, so the old versions
+  stay for 30 days as in any other. It is made like the parcel of a night shift, with a
+  temporary index, and changes nothing in the project.
 
 ## Not built yet
 

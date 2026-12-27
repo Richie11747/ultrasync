@@ -4,7 +4,7 @@
 //!
 //! An answer of the other PC counts only after both said the same twice, and is
 //! compared again from time to time. In doubt, this PC decides, as it always did.
-use crate::{care::Care, checks};
+use crate::{care::Care, checks, packages};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -337,10 +337,9 @@ impl Ahead {
     }
 
     async fn there(&self, peer: &Peer, dir: &Path, line: &str, look: &Look) -> Result<Said> {
-        let packages = look.hash("package-lock.json").context("no list of packages")?[..16].to_string();
-        let broken = || self.projects.lock().unwrap().get(dir).and_then(|p| p.broken.clone()) == Some(packages.clone());
+        let mark = packages::mark(look).context("no list of packages")?;
+        let broken = || self.projects.lock().unwrap().get(dir).and_then(|p| p.broken.clone()) == Some(mark.clone());
         ensure!(!broken(), "its packages cannot be installed there");
-        let mark = format!("node_modules\\.usync-{packages}");
         // The first line of the output tells where the project is on that PC.
         let whole = format!("(if not exist {mark} exit {NO_PACKAGES}) & cd & {line}");
         let secrets = self.hub.home.config()?.may_send_secrets(dir);
@@ -353,9 +352,9 @@ impl Ahead {
         let (mut code, mut out, mut ms) = run(whole.clone()).await?;
         if code == NO_PACKAGES {
             println!("installing packages of {} on {}", dir.display(), peer.name);
-            let (failed, said, _) = run(format!("npm ci --no-audit --no-fund --loglevel=error && type nul > {mark}")).await?;
+            let (failed, said, _) = run(packages::install(look, &mark)).await?;
             if failed != 0 {
-                self.projects.lock().unwrap().entry(dir.into()).or_default().broken = Some(packages);
+                self.projects.lock().unwrap().entry(dir.into()).or_default().broken = Some(mark);
                 bail!("installing packages ended with {failed}: {}", String::from_utf8_lossy(&said.output).trim());
             }
             (code, out, ms) = run(whole).await?;

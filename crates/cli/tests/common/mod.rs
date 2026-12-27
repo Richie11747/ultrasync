@@ -35,6 +35,7 @@ impl Pc {
             .args(["app", "--no-window"])
             .env("USYNC_CLAUDE", self.dir.join("fake.cmd"))
             .env("CLAUDE_CONFIG_DIR", self.dir.join("claude"))
+            .env("USYNC_BACKUPS", self.home.path().with_extension("backups"))
             .env("USYNC_LANG", "en")
             .stdout(Stdio::piped())
             .spawn()
