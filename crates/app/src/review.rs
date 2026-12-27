@@ -24,7 +24,7 @@ use usync_core::{
     protocol::{Mode, Step},
     Peer,
 };
-use usync_jobs::{run::Look, shift::Request, snapshot, task};
+use usync_jobs::{run::Look, secret, shift::Request, snapshot, task};
 
 const FAST: bool = cfg!(debug_assertions);
 /// Nobody has changed anything for this long, so the work is probably over.
@@ -121,6 +121,24 @@ fn backups() -> Result<PathBuf> {
 
 fn same(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b)
+}
+
+/// Files with passwords usually are in `.gitignore`, so they are not even among
+/// those that could be sent. A build may still need them.
+fn private(dir: &Path, look: &Look) -> Vec<String> {
+    let names = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_file());
+    let mut names: Vec<String> = names.filter_map(|e| e.file_name().into_string().ok()).filter(|n| secret(n) && look.hash(n).is_none()).collect();
+    names.sort();
+    names
+}
+
+/// Whether a step may have failed only because the other PC is slower.
+fn slow(d: &Done) -> bool {
+    let late = |l: &String| {
+        let l = l.to_lowercase();
+        ["timed out in", "timeout of", "exceeded timeout", "test timeout"].iter().any(|w| l.contains(w))
+    };
+    d.code.is_some_and(|c| c != 0) && d.output.iter().any(late)
 }
 
 /// Takes the output apart, one piece for each step.
@@ -234,7 +252,7 @@ impl Review {
         let shared = self.hub.folders.views().into_iter().find(|f| folder.as_ref().is_some_and(|b| same(&f.folder.path, b)));
         let view = |p: Project| {
             let n = now.get(&p.dir);
-            let steps = |c: &Checked| c.steps.iter().map(|s| json!({ "line": s.line, "code": s.code })).collect::<Vec<_>>();
+            let steps = |c: &Checked| c.steps.iter().map(|s| json!({ "line": s.line, "code": s.code, "slow": slow(s) })).collect::<Vec<_>>();
             let checked = p.checked.as_ref().map(|c| {
                 json!({ "at": c.at, "steps": steps(c), "left_out": c.left_out, "old": n.is_some_and(|n| n.key != c.key) })
             });
@@ -271,6 +289,13 @@ impl Review {
         for s in &failed {
             let output = s.output.join("\n").replace("```", "'''");
             prompt += &format!("\n\n`{}` ({} {})\n```\n{output}\n```", s.line, t("exit code", "návratový kód"), s.code.unwrap_or(1));
+        }
+        if failed.iter().any(|s| slow(s)) {
+            prompt += "\n\n";
+            prompt += t(
+                "This PC is slower than mine, so a test may only have run out of time. Find that out first, and in that case change nothing.",
+                "Tento počítač je pomalší než môj, takže testu mohol iba vypršať čas. Najprv to zisti a v takom prípade nič nemeň.",
+            );
         }
         if !c.left_out.is_empty() {
             prompt += &format!("\n\n{}: {}", t("Files that are missing here on purpose", "Súbory, ktoré tu zámerne chýbajú"), c.left_out.join(", "));
@@ -345,10 +370,12 @@ impl Review {
                 Err(None) => None,
                 Ok(l) => Some(l),
             };
+            let missing = self.now.lock().unwrap().get(&p.dir).map(|n| private(&p.dir, &n.look)).unwrap_or_default();
             let again = self.change(&p.dir, |p| {
                 p.running = None;
                 match end {
-                    Some(Looked { key: Some(key), codes, lines, left_out, error: None }) if !codes.is_empty() => {
+                    Some(Looked { key: Some(key), codes, lines, mut left_out, error: None }) if !codes.is_empty() => {
+                        left_out.extend(missing);
                         p.checked = Some(Checked { key, at: clock::now_ms(), steps: done(&lines, &r.lines, &codes), left_out });
                         p.error = None;
                         None
@@ -444,6 +471,19 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasons_that_are_not_mistakes_of_the_project_are_known() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, text) in [(".gitignore", ".env*\n"), (".env.local", "x"), (".env.example", "x"), ("a.txt", "x")] {
+            std::fs::write(d.path().join(name), text).unwrap();
+        }
+        let look = Look::default().again(d.path()).unwrap();
+        assert_eq!(private(d.path(), &look), [".env.local"]);
+        let step = |code, text: &str| Done { line: "npm test".into(), code: Some(code), output: vec![text.into()] };
+        assert!(slow(&step(1, "Error: Test timed out in 30000ms.")) && slow(&step(1, "Test timeout of 30000ms exceeded.")));
+        assert!(!slow(&step(0, "Test timed out in 30000ms.")) && !slow(&step(1, "expected 1 to be 2")));
+    }
 
     #[test]
     fn output_is_taken_apart_by_steps() {

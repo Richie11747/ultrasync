@@ -10,6 +10,8 @@ pub mod task;
 pub mod tools;
 pub mod worker;
 
+pub use project::secret;
+
 use anyhow::{bail, Result};
 use tokio::io::{AsyncRead, AsyncWrite};
 use usync_core::{

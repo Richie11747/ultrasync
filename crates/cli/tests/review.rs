@@ -70,7 +70,7 @@ fn a_project_is_checked_repaired_and_backed_up() {
     // Nobody asks for it. One step that fails does not stop the others.
     let s = laptop.until("the first check", |s| !view(s)["checked"].is_null());
     assert_eq!(codes(&s), [Some(0), Some(0), Some(3), Some(0)], "{:#}", view(&s));
-    assert_eq!((&view(&s)["checked"]["old"], &view(&s)["checked"]["left_out"]), (&json!(false), &json!([])));
+    assert_eq!((&view(&s)["checked"]["old"], &view(&s)["checked"]["left_out"]), (&json!(false), &json!([".env"])));
     assert_eq!(s["tasks"], json!([]), "it is not among the tasks of people");
     let said = |step: u32| laptop.ask(json!({ "do": "review_output", "dir": project, "step": step })).unwrap().to_string();
     assert!(said(1).contains("lint true") && said(2).contains("one is wrong") && said(3).contains("built"));

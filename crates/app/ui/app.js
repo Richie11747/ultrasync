@@ -443,6 +443,7 @@ function reviewed(r) {
       <button class="btn plain" ${act("review_options", { dir: r.dir })}>${L("Options", "Možnosti")}</button></div>
     ${c && html`<div class="wrap">${c.steps.map(chip)}${bad && !r.running && (claude ? html`<button class="btn main" ${act("review_fix_ask", { dir: r.dir })}>${L("Repair with Claude", "Opraviť cez Clauda")}</button>` : html`<button class="btn" ${act("page", { page: "settings" })}>${L("Log Claude in for repairs", "Prihlásiť Clauda na opravy")}</button>`)}</div>`}
     ${bad && c.left_out.length > 0 && html`<p class="small state warn wide">${L("These files were missing there, so a build can fail only because of them:", "Tieto súbory tam chýbali, build preto mohol zlyhať iba kvôli nim:")} ${c.left_out.join(", ")}</p>`}
+    ${c?.steps.some((s) => s.slow) && html`<p class="small state warn wide">${L(`Some test ran out of time. ${p.name} is slower, so it may not be a mistake.`, `Niektorému testu vypršal čas. ${p.name} je pomalší, takže to nemusí byť chyba.`)}</p>`}
     ${r.error && html`<p class="small state warn wide">${explain(r.error)}</p>`}${backupLine(r)}</div>`;
 }
 
