@@ -87,6 +87,143 @@ pub fn root(dir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(top.context("NOT_GIT: this folder is not a git project")?))
 }
 
+fn slashes(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// Everything unfinished in a project as a commit, without a change in it.
+struct Aside {
+    /// The last commit itself if nothing is unfinished.
+    commit: String,
+    tree: String,
+    left_out: Vec<String>,
+    /// A repository of its own that sees all commits, also the new one.
+    carrier: PathBuf,
+}
+
+fn set_aside(root: &Path, own: &Path, common: &Path, base: Option<&str>, tmp: &Path, secrets_allowed: bool) -> Result<Aside> {
+    let (index, objects) = (tmp.join("index"), tmp.join("objects"));
+    fs::create_dir(&objects)?;
+    if own.join("index").exists() {
+        // It knows sizes and times, so only changed files are read again.
+        fs::copy(own.join("index"), &index)?;
+    }
+    let theirs = common.join("objects");
+    let env = [("GIT_INDEX_FILE", index.as_path()), ("GIT_OBJECT_DIRECTORY", &objects), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", &theirs)];
+    let aside = |args: &[&str], input: Option<&[u8]>| run(root, &env, args, input);
+    aside(&["add", "--all"], None)?;
+    let new = match base {
+        Some(b) => aside(&["diff-index", "--cached", "--name-only", "--diff-filter=A", "-z", b], None)?,
+        None => aside(&["ls-files", "-z"], None)?,
+    };
+    let left_out: Vec<String> = if secrets_allowed { vec![] } else { paths(&new).into_iter().filter(|p| secret(p)).collect() };
+    if !left_out.is_empty() {
+        aside(&["update-index", "--force-remove", "-z", "--stdin"], Some(left_out.join("\0").as_bytes()))?;
+    }
+    let text = |b: Vec<u8>| Ok::<_, anyhow::Error>(String::from_utf8(b)?.trim().to_string());
+    let tree = text(aside(&["write-tree"], None)?)?;
+    let before = base.map(|b| git(root, &["rev-parse", &format!("{b}^{{tree}}")])).transpose()?;
+    let commit = match base {
+        Some(b) if before.as_ref() == Some(&tree) => b.to_string(),
+        b => {
+            let mut args = US.to_vec();
+            args.extend(["commit-tree", &tree, "-m", "Unfinished work, saved by UltraSync"]);
+            args.extend(b.iter().flat_map(|b| ["-p", b]));
+            text(aside(&args, None)?)?
+        }
+    };
+    let carrier = tmp.join("carrier");
+    let format = git(root, &["rev-parse", "--show-object-format"])?;
+    git(tmp, &["init", "--quiet", "--bare", &format!("--object-format={format}"), "carrier"])?;
+    fs::write(carrier.join("objects/info/alternates"), format!("{}\n{}\n", slashes(&objects), slashes(&theirs)))?;
+    Ok(Aside { commit, tree, left_out, carrier })
+}
+
+/// Files in these commits that look like passwords.
+fn secrets_in(root: &Path, commits: &[String]) -> Result<Vec<String>> {
+    let mut found = std::collections::BTreeSet::new();
+    for c in commits {
+        found.extend(paths(&run(root, &[], &["ls-tree", "-r", "-z", "--name-only", c], None)?).into_iter().filter(|p| secret(p)));
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// A copy of a project with its whole history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Copy {
+    /// Different whenever anything in it is.
+    pub key: String,
+    /// New files that look like passwords and are not in it.
+    pub left_out: Vec<String>,
+}
+
+/// Writes all branches, tags, stashes and unfinished work into one file, which
+/// `git clone` can open. What is not on a branch gets one named `usync-backup/...`.
+/// Changes nothing in the project. Without a change since `last`, no file is written.
+pub fn backup(dir: &Path, bundle: &Path, secrets_allowed: bool, last: Option<&str>) -> Result<Copy> {
+    let ask = |what: &str| git(dir, &["rev-parse", "--path-format=absolute", what]);
+    let root = root(dir)?;
+    let (own, common) = (PathBuf::from(ask("--absolute-git-dir")?), PathBuf::from(ask("--git-common-dir")?));
+    ensure!(git(dir, &["rev-parse", "--is-shallow-repository"])? == "false", "GIT_SHALLOW: only a part of the history is here, run git fetch --unshallow first");
+    let base = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok();
+
+    let mut refs: Vec<(String, String)> = vec![];
+    for line in git(&root, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags"])?.lines() {
+        let (id, name) = line.split_once(' ').context("unexpected answer of git")?;
+        refs.push((name.into(), id.into()));
+    }
+    let mut hidden = vec![];
+    for (i, line) in git(&root, &["stash", "list", "--format=%H %P"])?.lines().enumerate() {
+        // A stash keeps new files and what was staged in commits of their own.
+        let parts: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let id = parts.first().context("unexpected answer of git")?.clone();
+        if !secrets_allowed && !secrets_in(&root, &parts)?.is_empty() {
+            hidden.push(format!("stash@{{{i}}}"));
+        } else {
+            refs.push((format!("refs/heads/usync-backup/stash-{i}"), id));
+        }
+    }
+    let head = git(&root, &["symbolic-ref", "--quiet", "HEAD"]).ok();
+    if let (Some(base), None) = (&base, &head) {
+        refs.push(("refs/heads/usync-backup/detached".into(), base.clone()));
+    }
+    if !secrets_allowed {
+        let mut commits: Vec<String> = refs.iter().map(|(_, id)| format!("{id}^{{tree}}")).collect();
+        commits.sort();
+        commits.dedup();
+        let found = secrets_in(&root, &commits)?;
+        ensure!(found.is_empty(), "SECRET_IN_GIT: {}", found.join(", "));
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let aside = set_aside(&root, &own, &common, base.as_deref(), tmp.path(), secrets_allowed)?;
+    let mut key = blake3::Hasher::new();
+    // Not the commit, which has the time in it.
+    for (name, id) in refs.iter().map(|(a, b)| (a.as_str(), b.as_str())).chain([(head.as_deref().unwrap_or_default(), aside.tree.as_str())]) {
+        key.update(format!("{name} {id}\n").as_bytes());
+    }
+    let copy = Copy { key: key.finalize().to_hex().to_string(), left_out: [aside.left_out, hidden].concat() };
+    if last == Some(copy.key.as_str()) {
+        return Ok(copy);
+    }
+    if Some(&aside.commit) != base.as_ref() {
+        refs.push(("refs/heads/usync-backup/unfinished".into(), aside.commit));
+    }
+    let list: String = refs.iter().map(|(name, id)| format!("create {name} {id}\n")).collect();
+    run(&aside.carrier, &[], &["update-ref", "--stdin"], Some(list.as_bytes()))?;
+    // Where a clone begins.
+    let begin = match (&base, &head) {
+        (Some(_), Some(h)) => h.as_str(),
+        (Some(_), None) => "refs/heads/usync-backup/detached",
+        (None, _) => "refs/heads/usync-backup/unfinished",
+    };
+    git(&aside.carrier, &["symbolic-ref", "HEAD", begin])?;
+    let file = slashes(&std::path::absolute(bundle)?);
+    git(&aside.carrier, &["bundle", "create", "--quiet", &file, "HEAD", "--branches", "--tags"])?;
+    git(&aside.carrier, &["bundle", "verify", "--quiet", &file])?;
+    Ok(copy)
+}
+
 /// Packs the project that contains `dir`. Changes nothing in it.
 pub fn pack(dir: &Path, bundle: &Path, secrets_allowed: bool) -> Result<Snapshot> {
     let ask = |what: &str| git(dir, &["rev-parse", "--path-format=absolute", what]);
@@ -99,49 +236,13 @@ pub fn pack(dir: &Path, bundle: &Path, secrets_allowed: bool) -> Result<Snapshot
     }
     let base = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok();
     if let (Some(base), false) = (&base, secrets_allowed) {
-        let tracked = paths(&run(&root, &[], &["ls-tree", "-r", "-z", "--name-only", base], None)?);
-        let found: Vec<_> = tracked.into_iter().filter(|p| secret(p)).collect();
+        let found = secrets_in(&root, std::slice::from_ref(base))?;
         ensure!(found.is_empty(), "SECRET_IN_GIT: {}", found.join(", "));
     }
 
     let tmp = tempfile::tempdir()?;
-    let (index, objects) = (tmp.path().join("index"), tmp.path().join("objects"));
-    fs::create_dir(&objects)?;
-    if own.join("index").exists() {
-        // It knows sizes and times, so only changed files are read again.
-        fs::copy(own.join("index"), &index)?;
-    }
-    let theirs = common.join("objects");
-    let env = [("GIT_INDEX_FILE", index.as_path()), ("GIT_OBJECT_DIRECTORY", &objects), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", &theirs)];
-    let aside = |args: &[&str], input: Option<&[u8]>| run(&root, &env, args, input);
-    aside(&["add", "--all"], None)?;
-    let new = match &base {
-        Some(b) => aside(&["diff-index", "--cached", "--name-only", "--diff-filter=A", "-z", b], None)?,
-        None => aside(&["ls-files", "-z"], None)?,
-    };
-    let left_out: Vec<String> = if secrets_allowed { vec![] } else { paths(&new).into_iter().filter(|p| secret(p)).collect() };
-    if !left_out.is_empty() {
-        aside(&["update-index", "--force-remove", "-z", "--stdin"], Some(left_out.join("\0").as_bytes()))?;
-    }
-    let text = |b: Vec<u8>| Ok::<_, anyhow::Error>(String::from_utf8(b)?.trim().to_string());
-    let tree = text(aside(&["write-tree"], None)?)?;
-    let before = base.as_ref().map(|b| git(&root, &["rev-parse", &format!("{b}^{{tree}}")])).transpose()?;
-    let commit = match &base {
-        Some(b) if before.as_ref() == Some(&tree) => b.clone(),
-        b => {
-            let mut args = US.to_vec();
-            args.extend(["commit-tree", &tree, "-m", "Unfinished work, saved by UltraSync"]);
-            args.extend(b.iter().flat_map(|b| ["-p", b]));
-            text(aside(&args, None)?)?
-        }
-    };
-
+    let Aside { commit, left_out, carrier, .. } = set_aside(&root, &own, &common, base.as_deref(), tmp.path(), secrets_allowed)?;
     // A bundle needs a branch, and that must not appear in the project.
-    let carrier = tmp.path().join("carrier");
-    let format = git(&root, &["rev-parse", "--show-object-format"])?;
-    git(tmp.path(), &["init", "--quiet", "--bare", &format!("--object-format={format}"), "carrier"])?;
-    let slashes = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    fs::write(carrier.join("objects/info/alternates"), format!("{}\n{}\n", slashes(&objects), slashes(&theirs)))?;
     git(&carrier, &["update-ref", OUT, &commit])?;
     git(&carrier, &["bundle", "create", "--quiet", &slashes(&std::path::absolute(bundle)?), OUT])?;
 
@@ -337,6 +438,69 @@ mod tests {
         walk(p, p, &mut out);
         out.sort();
         out
+    }
+
+    #[test]
+    fn a_backup_has_everything_but_passwords() {
+        let d = tempfile::tempdir().unwrap();
+        let p = project(d.path());
+        git(&p, &["checkout", "--quiet", "-b", "idea"]).unwrap();
+        write(&p, "idea.txt", "idea\n");
+        commit(&p, "only here");
+        git(&p, &["tag", "-a", "v1", "-m", "one"]).unwrap();
+        git(&p, &["checkout", "--quiet", "main"]).unwrap();
+        for (n, file) in [("one", "x.txt"), ("two", "sub/.env")] {
+            write(&p, file, n);
+            git(&p, &["stash", "push", "--quiet", "--include-untracked"]).unwrap();
+        }
+        write(&p, "a.txt", "unfinished\n");
+        write(&p, "new.txt", "new\n");
+        write(&p, ".env", "PASSWORD=1");
+        let before = everything(&p);
+        let bundle = d.path().join("project.bundle");
+        let copy = backup(&p.join("src"), &bundle, false, None).unwrap();
+        assert!(before == everything(&p), "the backup changed the project");
+        assert_eq!(copy.left_out, [".env", "stash@{0}"]);
+
+        // Only git is needed to get all of it back.
+        git(d.path(), &["clone", "--quiet", "project.bundle", "back"]).unwrap();
+        let back = d.path().join("back");
+        assert_eq!((git(&back, &["branch", "--show-current"]).unwrap().as_str(), read(&back, "a.txt").as_str()), ("main", "a1\n"));
+        let shows = |what: &str| git(&back, &["show", what]);
+        assert_eq!(shows("origin/idea:idea.txt").unwrap(), "idea");
+        assert_eq!(shows("v1:idea.txt").unwrap(), "idea");
+        assert_eq!(shows("origin/usync-backup/unfinished:a.txt").unwrap(), "unfinished");
+        assert_eq!(shows("origin/usync-backup/unfinished:new.txt").unwrap(), "new");
+        assert_eq!(shows("origin/usync-backup/stash-1^3:x.txt").unwrap(), "one");
+        assert!(shows("origin/usync-backup/unfinished:.env").is_err() && shows("origin/usync-backup/stash-0").is_err());
+
+        // Without a change there is nothing to write, and any change counts.
+        fs::remove_file(&bundle).unwrap();
+        let again = |last: &Copy| backup(&p, &bundle, false, Some(&last.key)).unwrap();
+        assert!(again(&copy) == copy && !bundle.exists());
+        git(&p, &["branch", "another"]).unwrap();
+        let next = again(&copy);
+        assert!(next != copy && bundle.exists());
+
+        git(&p, &["checkout", "--quiet", "--detach", "idea"]).unwrap();
+        assert!(again(&next) != next);
+        git(d.path(), &["clone", "--quiet", "project.bundle", "detached"]).unwrap();
+        assert_eq!(read(&d.path().join("detached"), "idea.txt"), "idea\n");
+
+        write(&p, "server.key", "x");
+        commit(&p, "a mistake");
+        let e = backup(&p, &bundle, false, None).unwrap_err().to_string();
+        assert!(e.contains("SECRET_IN_GIT: .env, server.key"), "{e}");
+        backup(&p, &bundle, true, None).unwrap();
+
+        // One without any commit yet.
+        let fresh = d.path().join("fresh");
+        fs::create_dir(&fresh).unwrap();
+        git(&fresh, &["init", "--quiet"]).unwrap();
+        write(&fresh, "a.txt", "first\n");
+        backup(&fresh, &bundle, false, None).unwrap();
+        git(d.path(), &["clone", "--quiet", "project.bundle", "first"]).unwrap();
+        assert_eq!(read(&d.path().join("first"), "a.txt"), "first\n");
     }
 
     #[test]
