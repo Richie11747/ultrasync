@@ -62,10 +62,22 @@ profiles of the services until its next start, and they are removed then.
 The way from 0.6.0 was tried with two copies: the old program sends the new one, which
 then replaces the old one and keeps its keys and settings.
 
+## The big check, version 0.9
+
+Two copies on this PC again, with a real Next.js project of 350 tests: installing the
+packages, typecheck, lint, format, tests and build took 533 s together the first time.
+Two tests ran out of their 30 s there, so the window now says when a slower PC may be
+the only reason. The project was the same afterwards, also for git.
+
+## Two real PCs
+
+So far only this: a desktop with an i5-6400 (4 cores, 8 GB, still with version 0.6.0)
+took a file of 18 MB, and a signal over the cable woke it up within 10 s.
+
 ## Still open
 
-- Everything between two real PCs, including sleep and a pulled cable.
-- Waking, restarting and shutting down the other PC, and the firewall prompt.
+- Everything else between two real PCs, including commands and a pulled cable.
+- Restarting and shutting down the other PC, and the firewall prompt.
 - The shared clipboard after a locked PC is unlocked.
 
 Measurements of AI models and video conversion belong to version 0.6, which was
