@@ -112,7 +112,9 @@ pub struct Stats {
     pub name: String,
     pub app_version: String,
     pub system: SystemInfo,
-    /// Whether the other PC may run commands here.
+    /// Whether the other PC may run commands here. Version 0.6 called it `commands`,
+    /// and what we remember of a PC has to outlive an update.
+    #[serde(alias = "commands")]
     pub helper: bool,
     pub clipboard: bool,
     /// Addresses of the network cards, for waking this PC up.
@@ -255,4 +257,17 @@ pub enum PairMessage {
     Reveal { nonce: [u8; 32] },
     /// Both, after the user has compared the codes.
     Decision { accept: bool, name: String, port: u16 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_seen_by_an_older_version_is_still_known() {
+        let old = r#"{ "name": "PC", "app_version": "0.6.0", "system": { "cpu": "x", "threads": 4, "ram_total": 1, "ram_available": 1, "cpu_load": 4.9 },
+            "commands": true, "clipboard": false, "receive": true, "macs": [[1, 2, 3, 4, 5, 6]] }"#;
+        let s: Stats = serde_json::from_str(old).unwrap();
+        assert_eq!((s.helper, s.silent, s.macs), (true, false, vec![[1, 2, 3, 4, 5, 6]]));
+    }
 }

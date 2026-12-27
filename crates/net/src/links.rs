@@ -68,7 +68,7 @@ pub struct Links {
 
 impl Links {
     pub fn new(home: Home) -> Arc<Self> {
-        let seen = read_json(&home.path().join(SEEN)).ok().flatten().unwrap_or_default();
+        let seen = read_json(&home.path().join(SEEN)).inspect_err(|e| eprintln!("{e:#}")).ok().flatten().unwrap_or_default();
         Arc::new(Self {
             home,
             live: Default::default(),
