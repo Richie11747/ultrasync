@@ -74,6 +74,10 @@ own, and the check after taking it over was fine. Backups of four real projects 
 138 commits, 0.2 to 4.7 MB) were ready 3 to 5 s after adding them. Clones of them had
 all branches, tags and unfinished files.
 
+`experiments/silent.mjs` with 0.9.0 took 704 s and found nothing wrong: 3 programs ready
+in 155 s, all 55 attempts of a harmful command were made, going back from a version that
+cannot reach its owner took 149 s, and Windows was as before at the end.
+
 ## Two real PCs
 
 So far only this: a desktop with an i5-6400 (4 cores, 8 GB, still with version 0.6.0)
