@@ -40,6 +40,9 @@ for a terminal. There is no master: whoever starts a task coordinates it.
 - **A command from the terminal ends with its connection.** A coding agent that
   gives up must not leave something running.
 - **Job objects** make Windows end a command with everything it started.
+- **Results travel like the project:** a list first, then only what differs, compressed
+  with zstd. A file that was edited here in the meantime stays, and the other version is
+  put next to it.
 - **After a command only files with a new size or time are read.** Reading all of
   them made virus scanners check every new file, which took longer than sending.
 - **Folders are compared three ways:** here, there, and what both had last. That

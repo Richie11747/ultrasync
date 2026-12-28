@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod frame;
 pub mod links;
 pub mod nearby;
+pub mod packed;
 pub mod pairing;
 pub mod pipe;
 pub mod probe;

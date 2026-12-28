@@ -78,6 +78,25 @@ all branches, tags and unfinished files.
 in 155 s, all 55 attempts of a harmful command were made, going back from a version that
 cannot reach its owner took 149 s, and Windows was as before at the end.
 
+## Results that come back quickly
+
+Measured on 2026-12-28 with two copies on this PC and `experiments/slow-link.py` at
+100 Mbit/s between them. The project has 350 files, and its command makes the real output
+of a Next.js build, 1360 files with 57 MB, by copying it, which alone takes 2 to 3 s.
+Two rounds each:
+
+| Test | Before | Now |
+|---|---|---|
+| Sending the project for the first time | 5.7 to 7.4 s | 1.4 s |
+| The next command, nothing changed | 3 s | 0.2 to 0.4 s |
+| Command and its whole output back | 33 to 46 s | 10 to 12 s |
+| The same when the output is already here | 50 to 54 s | 5.5 to 6.3 s |
+
+Files were read, sent and written one after another, while the virus scanner looked at
+each. Now 16 go at once, only those that differ travel, and they are compressed: this
+output to a quarter, source code to a half. The content now takes about 1.3 s on the way.
+Of the rest, 3 to 4 s go to the first reading of the new files, which the scanner checks.
+
 ## A faster check instead of a second PC
 
 On 2026-12-28 the typecheck of the project from the big check (three runs each, on this

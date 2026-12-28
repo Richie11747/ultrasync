@@ -38,7 +38,8 @@ async fn both_users_confirm_the_same_code() {
         pa.decide(true);
         pb.decide(accept);
         for _ in 0..100 {
-            if matches!(pa.view().0, Step::Done { .. } | Step::Failed { .. }) {
+            // Each PC notes the other one by itself, so one may be done earlier.
+            if [&pa, &pb].iter().all(|p| matches!(p.view().0, Step::Done { .. } | Step::Failed { .. })) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

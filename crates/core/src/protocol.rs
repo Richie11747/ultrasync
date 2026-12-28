@@ -241,7 +241,9 @@ pub enum Reply {
     /// With `steps`, their exit codes are here too, and `code` is the first one
     /// that is not 0. Steps that did not run are missing at the end.
     Exit { code: i32, steps: Vec<i32> },
-    File(FileInfo),
+    /// So many files have changed. Their list follows, then [`Reply::Need`] goes the
+    /// other way, and then their content.
+    Files(u32),
     Tasks(Vec<TaskInfo>),
     Error(String),
 }

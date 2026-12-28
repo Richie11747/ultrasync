@@ -4,13 +4,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use usync_core::protocol::{HEARTBEAT_LIMIT, MAX_FRAME};
 
-/// Writes one length-prefixed JSON message.
-pub async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin + ?Sized), msg: &T) -> Result<()> {
+/// One length-prefixed JSON message.
+pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(msg)?;
     ensure!(body.len() <= MAX_FRAME as usize, "message too large");
     let mut buf = (body.len() as u32).to_be_bytes().to_vec();
     buf.extend_from_slice(&body);
-    w.write_all(&buf).await?;
+    Ok(buf)
+}
+
+pub async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin + ?Sized), msg: &T) -> Result<()> {
+    w.write_all(&encode(msg)?).await?;
     w.flush().await?;
     Ok(())
 }

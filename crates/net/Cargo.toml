@@ -17,6 +17,7 @@ serde_json.workspace = true
 tokio.workspace = true
 webpki.workspace = true
 windows-sys.workspace = true
+zstd.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies]

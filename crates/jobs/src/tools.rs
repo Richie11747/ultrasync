@@ -138,7 +138,7 @@ pub async fn serve(home: &Home, s: &mut dyn Wire, key: &str, count: u32) -> Resu
     fs::create_dir_all(&dir)?;
     frame::write(s, &Reply::Ok).await?;
     let files = read_list(s, &dir, count).await?;
-    fetch_missing(s, &dir, &files).await?;
+    fetch_missing(s, &dir, &files, Default::default()).await?;
     fs::write(dir.join(WHOLE), "")?;
     for old in fs::read_dir(&all)?.flatten().filter(|e| e.file_name() != key) {
         let old_name = old.file_name().to_string_lossy().into_owned();

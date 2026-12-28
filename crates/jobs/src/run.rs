@@ -11,11 +11,12 @@ use std::{
     collections::BTreeSet,
     fs,
     future::Future,
+    io::Write,
     path::{Path, PathBuf},
 };
 use tokio::{
     fs::File,
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
     task::JoinSet,
     time::{interval, timeout},
@@ -27,7 +28,8 @@ use usync_core::{
 };
 use usync_net::{
     client::Way,
-    frame::{self, copy},
+    frame,
+    packed::{Packer, Unpacker},
     Stream,
 };
 
@@ -35,6 +37,8 @@ use usync_net::{
 const SMALL: u64 = 1 << 20;
 /// Files written at the same time. Virus scanners make each one slow.
 const WRITERS: usize = 16;
+/// Files read at once. Up to three times as many wait in memory, each at most 1 MiB.
+const READERS: usize = 32;
 /// Keeps a `Need` message below the frame limit.
 const NEED_CHUNK: usize = 5000;
 
@@ -60,68 +64,94 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + 
     tokio::task::spawn_blocking(f).await?
 }
 
-/// Receives one file and puts it in place only when complete.
-async fn receive(s: &mut (impl AsyncRead + Unpin + ?Sized), to: &Path, size: u64) -> Result<()> {
-    let dir = to.parent().context("no folder")?;
-    fs::create_dir_all(dir)?;
-    let tmp = tempfile::Builder::new().prefix(".usync-").tempfile_in(dir)?;
-    copy(s, &mut File::from_std(tmp.reopen()?), size).await?;
-    tmp.persist(to).with_context(|| format!("writing {}", to.display()))?;
-    Ok(())
-}
-
-/// Reads which files the client has.
+/// Reads which files the other side has.
 pub(crate) async fn read_list(s: &mut dyn Wire, root: &Path, count: u32) -> Result<Files> {
     let mut wanted = Files::new();
+    let mut list = Unpacker::new(s)?;
     for _ in 0..count {
-        let f: FileInfo = timeout(HEARTBEAT_LIMIT, frame::read(s)).await.context("the transfer stalled")??;
+        let f: FileInfo = list.message().await?;
         project::inside(root, &f.path)?;
         wanted.insert(f.path, Entry { size: f.size, hash: f.hash });
     }
+    list.finish()?;
     Ok(wanted)
 }
 
-/// Asks for the files that differ from those in `root`, and receives them.
-pub(crate) async fn fetch_missing(s: &mut dyn Wire, root: &Path, wanted: &Files) -> Result<()> {
-    let (r, w) = (root.to_path_buf(), wanted.clone());
-    let need = busy(s, blocking(move || {
-        let differs = |(name, e): (&String, &Entry)| {
-            let p = r.join(name);
-            // The size is quicker to compare than the content.
-            fs::metadata(&p).map_or(true, |m| m.len() != e.size) || project::entry(&p).map_or(true, |have| have != *e)
-        };
-        Ok(w.iter().enumerate().filter(|(_, f)| differs(*f)).map(|(i, _)| i as u32).collect::<Vec<_>>())
-    }))
-    .await?;
+/// Asks for these files of the list.
+async fn ask_for(s: &mut dyn Wire, need: &[u32]) -> Result<()> {
     for part in need.chunks(NEED_CHUNK) {
         frame::write(s, &Reply::Need(part.to_vec())).await?;
     }
-    frame::write(s, &Reply::Need(vec![])).await?;
-    let names: Vec<_> = wanted.iter().collect();
+    frame::write(s, &Reply::Need(vec![])).await
+}
+
+/// A file that comes: where it goes, its size, and whether it may be seen there before
+/// it is complete. That is much quicker, because virus scanners check a file again
+/// when it gets another name.
+type Coming = (PathBuf, u64, bool);
+
+async fn receive_contents(s: &mut dyn Wire, files: Vec<Coming>) -> Result<()> {
+    let mut from = Unpacker::new(s)?;
     let mut writes = JoinSet::new();
-    for i in need {
-        let (name, e) = names[i as usize];
-        let to = project::inside(root, name)?;
-        if e.size > SMALL {
-            receive(s, &to, e.size).await?;
+    let whole = |to: &Path| -> Result<tempfile::NamedTempFile> {
+        let dir = to.parent().context("no folder")?;
+        fs::create_dir_all(dir)?;
+        Ok(tempfile::Builder::new().prefix(".usync-").tempfile_in(dir)?)
+    };
+    for (to, size, direct) in files {
+        let failed = |to: &Path| format!("writing {}", to.display());
+        if size > SMALL {
+            let tmp = whole(&to)?;
+            from.copy(&mut File::from_std(tmp.reopen()?), size).await?;
+            tmp.persist(&to).with_context(|| failed(&to))?;
             continue;
         }
-        let mut data = vec![0; e.size as usize];
-        timeout(HEARTBEAT_LIMIT, s.read_exact(&mut data)).await.context("the transfer stalled")??;
+        let data = from.read(size as usize).await?;
         if writes.len() >= WRITERS {
             writes.join_next().await.context("no writer")???;
         }
-        // Half a file after a crash is no problem here: the next run compares
-        // the content and sends it again.
         writes.spawn_blocking(move || {
-            fs::create_dir_all(to.parent().context("no folder")?)?;
-            fs::write(&to, data).with_context(|| format!("writing {}", to.display()))
+            if direct {
+                fs::create_dir_all(to.parent().context("no folder")?)?;
+                return fs::write(&to, data).with_context(|| failed(&to));
+            }
+            let mut tmp = whole(&to)?;
+            tmp.write_all(&data)?;
+            tmp.persist(&to).map(drop).with_context(|| failed(&to))
         });
     }
+    from.finish()?;
     while let Some(r) = writes.join_next().await {
         r??;
     }
     Ok(())
+}
+
+/// Asks for the files that differ from those in `root`, and receives them. `before`
+/// is what was there the last time.
+pub(crate) async fn fetch_missing(s: &mut dyn Wire, root: &Path, wanted: &Files, before: (Files, Stamps)) -> Result<()> {
+    let (r, w) = (root.to_path_buf(), wanted.clone());
+    let need = busy(s, blocking(move || {
+        let differs = |(name, e): &(&String, &Entry)| {
+            let p = r.join(name);
+            // The size and the time are quicker to compare than the content.
+            let Ok(m) = fs::metadata(&p) else { return true };
+            if m.len() != e.size {
+                return true;
+            }
+            let known = before.0.get(*name).filter(|b| b.size == e.size && before.1.get(*name) == Some(&project::stamp(&m)));
+            known.map_or_else(|| project::entry(&p).map_or(true, |have| have != **e), |have| have != *e)
+        };
+        let all: Vec<_> = w.iter().collect();
+        Ok(project::parallel(&all, differs).into_iter().enumerate().filter(|(_, d)| *d).map(|(i, _)| i as u32).collect::<Vec<_>>())
+    }))
+    .await?;
+    ask_for(s, &need).await?;
+    // Half a file after a crash is no problem here: the next run compares the content
+    // and sends it again.
+    let names: Vec<_> = wanted.iter().collect();
+    let coming = need.into_iter().map(|i| names[i as usize]).map(|(name, e)| Ok((project::inside(root, name)?, e.size, true)));
+    receive_contents(s, coming.collect::<Result<_>>()?).await
 }
 
 /// Agent side.
@@ -141,17 +171,24 @@ pub(crate) async fn serve(home: &Home, s: &mut dyn Wire, run: Run) -> Result<()>
     // Remove what we once had from the project and what is gone there now.
     let known_file = base.join("known.json");
     let known: BTreeSet<String> = fs::read(&known_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    for old in known.iter().filter(|k| !wanted.contains_key(*k)) {
-        let _ = fs::remove_file(project::inside(&root, old)?);
-    }
+    let old = known.iter().filter(|k| !wanted.contains_key(*k)).map(|k| project::inside(&root, k)).collect::<Result<Vec<_>>>()?;
+    busy(s, blocking(move || Ok(drop(project::parallel(&old, |p| fs::remove_file(p)))))).await?;
     // Written before the files arrive, so that an interruption loses nothing.
     let all: BTreeSet<&String> = known.iter().chain(wanted.keys()).collect();
     fs::write(&known_file, serde_json::to_vec(&all)?)?;
 
-    fetch_missing(s, &root, &wanted).await?;
+    // Only saves time. If it is missing or damaged, the files are read again.
+    let seen_file = base.join("seen.json");
+    let seen = fs::read(&seen_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    fetch_missing(s, &root, &wanted, seen).await?;
 
     let (r, w) = (root.clone(), wanted.clone());
-    let stamps = busy(s, blocking(move || Ok(project::stamps(&r, &w)))).await?;
+    let stamps = busy(s, blocking(move || {
+        let stamps = project::stamps(&r, &w);
+        fs::write(&seen_file, serde_json::to_vec(&(&w, &stamps))?)?;
+        Ok(stamps)
+    }))
+    .await?;
     if let Some(id) = run.task.clone() {
         task::start(home, &base, lock, id, Run { task: None, ..run }, wanted, stamps)?;
         return frame::write(s, &Reply::Ok).await;
@@ -190,24 +227,24 @@ pub(crate) async fn send_back(
         frame::write(s, &end).await?;
         return frame::write(s, &Reply::Ok).await;
     }
+    let asked = get.iter().map(|g| project::inside(&root, g)).collect::<Result<Vec<_>>>()?;
+    let (r, a) = (root.clone(), after.clone());
+    let asked = busy(s, blocking(move || collect(&r, asked, &a))).await?;
     let mut back: Files = after.into_iter().filter(|(n, e)| wanted.get(n) != Some(e)).collect();
-    for g in get {
-        let (p, r) = (project::inside(&root, g)?, root.clone());
-        back.extend(busy(s, blocking(move || collect(&r, &p))).await?);
-    }
+    back.extend(asked);
     frame::write(s, &end).await?;
-    for (name, e) in &back {
-        frame::write(s, &Reply::File(info(name, e))).await?;
-        copy(&mut File::open(root.join(name)).await?, s, e.size).await?;
+    if !back.is_empty() {
+        frame::write(s, &Reply::Files(back.len() as u32)).await?;
+        send_files(s, &root, &back, |_, _| {}, |_| {}).await?;
     }
     frame::write(s, &Reply::Ok).await?;
     Ok(())
 }
 
-/// A requested file, or all files of a requested folder, even if ignored.
-fn collect(root: &Path, path: &Path) -> Result<Files> {
-    let mut files = Files::new();
-    let mut todo = vec![path.to_path_buf()];
+/// Requested files, and all files of requested folders, even if ignored. Those in
+/// `known` were just read.
+fn collect(root: &Path, mut todo: Vec<PathBuf>, known: &Files) -> Result<Files> {
+    let mut found = vec![];
     while let Some(p) = todo.pop() {
         let Ok(m) = fs::symlink_metadata(&p) else { continue };
         if m.is_dir() {
@@ -216,11 +253,12 @@ fn collect(root: &Path, path: &Path) -> Result<Files> {
             }
         } else if m.is_file() {
             if let Some(name) = p.strip_prefix(root)?.to_str() {
-                files.insert(name.replace('\\', "/"), project::entry(&p)?);
+                found.push((name.replace('\\', "/"), p));
             }
         }
     }
-    Ok(files)
+    let read = project::parallel(&found, |(name, p)| known.get(name).map_or_else(|| project::entry(p), |e| Ok(e.clone())));
+    found.into_iter().zip(read).map(|((name, _), e)| Ok((name, e?))).collect()
 }
 
 pub(crate) async fn send_output(s: &mut dyn Wire, b: &[u8]) -> Result<()> {
@@ -408,12 +446,14 @@ async fn send(way: Way<'_>, peer: &Peer, sent: &Sent, task: Option<String>, scre
     Ok(s)
 }
 
-/// Lists files of `root` and sends those that the server asks for. `begin` gets
+/// Lists files of `root` and sends those that the other side asks for. `begin` gets
 /// their number and size, `progress` the bytes sent so far.
-pub(crate) async fn send_files(s: &mut Stream, root: &Path, files: &Files, begin: impl FnOnce(usize, u64), mut progress: impl FnMut(u64)) -> Result<()> {
+pub(crate) async fn send_files(s: &mut dyn Wire, root: &Path, files: &Files, begin: impl FnOnce(usize, u64), mut progress: impl FnMut(u64)) -> Result<()> {
+    let mut list = Packer::new(s)?;
     for (name, e) in files {
-        frame::write(s, &info(name, e)).await?;
+        list.write(&frame::encode(&info(name, e))?).await?;
     }
+    list.finish().await?;
     let names: Vec<_> = files.iter().collect();
     let mut need = vec![];
     loop {
@@ -423,47 +463,48 @@ pub(crate) async fn send_files(s: &mut Stream, root: &Path, files: &Files, begin
             _ => bail!("unexpected reply"),
         }
     }
-    let total: u64 = need.iter().filter_map(|i| names.get(*i as usize)).map(|(_, e)| e.size).sum();
-    begin(need.len(), total);
-    // Small files are read ahead, because opening one often takes longer than
-    // sending it.
     let mut queue = Vec::with_capacity(need.len());
     for i in need {
         let (name, e) = names.get(i as usize).context("unexpected file number")?;
         queue.push((root.join(name), e.size));
     }
-    let (tx, mut ready) = mpsc::channel(256);
+    begin(queue.len(), queue.iter().map(|(_, size)| size).sum());
+    // Small files are read ahead, because opening one often takes longer than
+    // sending it.
+    let (tx, mut ready) = mpsc::channel(1);
     tokio::task::spawn_blocking(move || {
-        for (path, size) in queue {
-            let small = if size > SMALL { Ok(None) } else { fs::read(&path).map(Some) };
-            if tx.blocking_send((path, size, small)).is_err() {
+        for part in queue.chunks(READERS) {
+            let read = project::parallel(part, |(path, size)| if *size > SMALL { Ok(None) } else { fs::read(path).map(Some) });
+            if tx.blocking_send(part.iter().cloned().zip(read).collect::<Vec<_>>()).is_err() {
                 return;
             }
         }
     });
+    let mut to = Packer::new(s)?;
     let mut done = 0;
-    while let Some((path, size, small)) = ready.recv().await {
-        let changed = || format!("{} was changed during the transfer, try again", path.display());
-        match small.with_context(|| format!("reading {}", path.display()))? {
-            Some(data) => {
-                ensure!(data.len() as u64 == size, changed());
-                timeout(HEARTBEAT_LIMIT, s.write_all(&data)).await.context("the transfer stalled")??;
+    while let Some(part) = ready.recv().await {
+        for ((path, size), small) in part {
+            let changed = || format!("{} was changed during the transfer, try again", path.display());
+            match small.with_context(|| format!("reading {}", path.display()))? {
+                Some(data) => {
+                    ensure!(data.len() as u64 == size, changed());
+                    to.write(&data).await?;
+                }
+                None => {
+                    let mut f = File::open(&path).await?;
+                    ensure!(f.metadata().await?.len() == size, changed());
+                    to.copy(&mut f, size).await?;
+                }
             }
-            None => {
-                let mut f = File::open(&path).await?;
-                ensure!(f.metadata().await?.len() == size, changed());
-                copy(&mut f, s, size).await?;
-            }
+            done += size;
+            progress(done);
         }
-        done += size;
-        progress(done);
     }
-    s.flush().await?;
-    Ok(())
+    to.finish().await
 }
 
 pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, screen: &mut impl Screen) -> Result<i32> {
-    let Sent { root, files, get, .. } = sent;
+    let root = &sent.root;
     let mut code = None;
     let mut received = 0;
     loop {
@@ -480,15 +521,14 @@ pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, screen: &mut impl 
                     screen.note(Note::Steps(&steps));
                 }
             }
-            Reply::File(f) if !screen.keeps_files() => {
-                copy(s, &mut tokio::io::sink(), f.size).await?;
-                received += 1;
-            }
-            Reply::File(f) => {
-                let asked = get.iter().any(|g| f.path == *g || f.path.starts_with(&format!("{g}/")));
-                let to = place(root, &f, files.get(&f.path), asked, screen)?;
-                receive(s, &to, f.size).await?;
-                received += 1;
+            Reply::Files(count) => {
+                let list = read_list(s, root, count).await?;
+                if screen.keeps_files() {
+                    received = receive_changed(s, sent, list, screen).await?;
+                } else {
+                    ask_for(s, &[]).await?;
+                    received = count;
+                }
             }
             Reply::Ok => break,
             _ => bail!("unexpected reply"),
@@ -500,24 +540,52 @@ pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, screen: &mut impl 
     code.context("the other PC did not report a result")
 }
 
-/// Where a returned file goes. A file that was edited here in the meantime is
-/// kept, and the other version is saved next to it.
-fn place(root: &Path, f: &FileInfo, sent: Option<&Entry>, asked: bool, screen: &mut impl Screen) -> Result<PathBuf> {
-    let to = project::inside(root, &f.path)?;
-    if asked || !to.exists() {
-        return Ok(to);
+/// Receives files that a command has changed, except those that are the same here.
+/// Returns their number.
+async fn receive_changed(s: &mut dyn Wire, sent: &Sent, list: Files, screen: &mut impl Screen) -> Result<u32> {
+    let Sent { root, files, get, .. } = sent;
+    let asked = |f: &str| get.iter().any(|g| f == g || f.starts_with(&format!("{g}/")));
+    let all: Vec<(String, Entry, bool)> = list.into_iter().map(|(name, e)| (name.clone(), e, asked(&name))).collect();
+    let (r, look) = (root.clone(), all.clone());
+    let have = busy(s, blocking(move || {
+        let read = |(name, e, asked): &(String, Entry, bool)| {
+            let p = project::inside(&r, name)?;
+            match fs::metadata(&p) {
+                Err(_) => Ok(None),
+                // It is replaced anyway.
+                Ok(m) if *asked && m.len() != e.size => Ok(Some(Entry { size: m.len(), hash: String::new() })),
+                Ok(_) => project::entry(&p).map(Some),
+            }
+        };
+        project::parallel(&look, read).into_iter().collect::<Result<Vec<_>>>()
+    }))
+    .await?;
+    let (mut need, mut coming) = (vec![], vec![]);
+    for (i, ((name, e, asked), have)) in all.iter().zip(have).enumerate() {
+        if have.as_ref() == Some(e) {
+            continue;
+        }
+        let to = project::inside(root, name)?;
+        let edited = have.is_some() && !asked && have.as_ref() != files.get(name);
+        // What was asked for can simply be asked for again after a crash.
+        let direct = *asked && have.is_none();
+        need.push(i as u32);
+        coming.push((if edited { beside(&to, name, screen)? } else { to }, e.size, direct));
     }
-    let have = project::entry(&to)?;
-    if sent == Some(&have) || have.hash == f.hash {
-        return Ok(to);
-    }
-    let mut name = to.file_name().context("no name")?.to_os_string();
-    name.push(".from-other-pc");
-    screen.note(Note::Kept { file: &f.path, other: &name.to_string_lossy() });
-    Ok(to.with_file_name(name))
+    ask_for(s, &need).await?;
+    receive_contents(s, coming).await?;
+    Ok(need.len() as u32)
 }
 
-pub(crate) async fn next(s: &mut Stream) -> Result<Reply> {
+/// Where the other version of a file goes that was edited here in the meantime.
+fn beside(to: &Path, name: &str, screen: &mut impl Screen) -> Result<PathBuf> {
+    let mut other = to.file_name().context("no name")?.to_os_string();
+    other.push(".from-other-pc");
+    screen.note(Note::Kept { file: name, other: &other.to_string_lossy() });
+    Ok(to.with_file_name(other))
+}
+
+pub(crate) async fn next(s: &mut dyn Wire) -> Result<Reply> {
     loop {
         let reply = timeout(HEARTBEAT_LIMIT, frame::read::<Reply>(s))
             .await
@@ -549,6 +617,80 @@ pub fn overloaded(here: &SystemInfo, there: &SystemInfo) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Notes(Vec<String>);
+
+    impl Screen for Notes {
+        fn output(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        fn note(&mut self, n: Note) {
+            if let Note::Kept { file, other } = n {
+                self.0.push(format!("{file} -> {other}"));
+            }
+        }
+    }
+
+    fn put(root: &Path, files: &[(&str, &str)]) -> Files {
+        for (name, text) in files {
+            let p = root.join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+        files.iter().map(|(n, _)| (n.to_string(), project::entry(&root.join(n)).unwrap())).collect()
+    }
+
+    #[tokio::test]
+    async fn only_changed_files_come_back_and_edited_ones_stay() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let read = |name: &str| fs::read_to_string(here.path().join(name)).unwrap();
+        let big = "0123456789".repeat(300_000);
+        let files = put(here.path(), &[("formatted.ts", "a"), ("edited.ts", "a")]);
+        put(here.path(), &[("edited.ts", "mine"), ("dist/same.js", "same"), ("dist/old.js", "old"), ("dist/size.js", "longer")]);
+        let back = put(there.path(), &[
+            ("formatted.ts", "b"), ("edited.ts", "theirs"), ("new/file.ts", "new"),
+            ("dist/same.js", "same"), ("dist/old.js", "new"), ("dist/size.js", ""), ("dist/big.js", &big),
+        ]);
+        let sent = Sent { root: here.path().into(), line: String::new(), files, get: vec!["dist".into()], shift: false, held: vec![], steps: vec![], quiet: false };
+        let (mut a, mut b) = tokio::io::duplex(1000);
+        let mut notes = Notes::default();
+        let begin = |need, _| assert_eq!(need, 6);
+        let (sending, received) = tokio::join!(send_files(&mut a, there.path(), &back, begin, |_| {}), async {
+            let list = read_list(&mut b, here.path(), back.len() as u32).await?;
+            receive_changed(&mut b, &sent, list, &mut notes).await
+        });
+        sending.unwrap();
+        assert_eq!(received.unwrap(), 6);
+        assert_eq!(["formatted.ts", "edited.ts", "edited.ts.from-other-pc", "new/file.ts", "dist/old.js", "dist/size.js"].map(read), ["b", "mine", "theirs", "new", "new", ""]);
+        assert!(read("dist/big.js") == big);
+        assert_eq!(notes.0, ["edited.ts -> edited.ts.from-other-pc"]);
+        assert_eq!(fs::read_dir(here.path()).unwrap().count(), 5, "something temporary was left");
+    }
+
+    #[tokio::test]
+    async fn a_project_is_sent_once_and_repaired_when_it_differs() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let files = put(here.path(), &[("a", "1"), ("b/c", "2"), ("d", "3")]);
+        for expected in [3, 0, 1] {
+            let seen = (files.clone(), project::stamps(there.path(), &files));
+            if expected == 1 {
+                // As after a command that has changed a file without its size.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                put(there.path(), &[("d", "x")]);
+            }
+            let (mut a, mut b) = tokio::io::duplex(1000);
+            let begin = |need, _| assert_eq!(need, expected);
+            let (sending, receiving) = tokio::join!(send_files(&mut a, here.path(), &files, begin, |_| {}), async {
+                let list = read_list(&mut b, there.path(), 3).await?;
+                fetch_missing(&mut b, there.path(), &list, seen).await
+            });
+            sending.unwrap();
+            receiving.unwrap();
+            assert_eq!(fs::read_to_string(there.path().join("d")).unwrap(), "3");
+        }
+    }
 
     #[test]
     fn work_moves_only_when_it_helps() {

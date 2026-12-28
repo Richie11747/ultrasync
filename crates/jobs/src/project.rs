@@ -7,6 +7,31 @@ use std::{
 };
 pub use usync_core::paths::inside;
 
+/// Virus scanners check every file when it is opened, so many are opened at once.
+const THREADS: usize = 16;
+
+/// Does the same with everything in a list, and keeps its order.
+pub fn parallel<T: Sync, R: Send>(all: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let list = std::sync::Mutex::new(all.iter().enumerate());
+    let work = || {
+        let mut done = vec![];
+        loop {
+            // In a statement of its own, so that the others do not wait for the work.
+            let one = list.lock().unwrap().next();
+            let Some((i, x)) = one else { return done };
+            done.push((i, f(x)));
+        }
+    };
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let others: Vec<_> = (1..THREADS.min(all.len())).map(|_| s.spawn(work)).collect();
+        let mut done = work();
+        others.into_iter().for_each(|t| done.extend(t.join().expect("a thread has failed")));
+        done
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
 /// Never copied: large, and rebuilt by the tools on each PC. They stay in place
 /// on the other PC, so its next build is quick.
 const SKIP: [&str; 9] = [".git", ".ultrasync", "target", "node_modules", ".venv", "venv", "__pycache__", ".next", ".gradle"];
@@ -114,20 +139,22 @@ fn walk(root: &Path) -> Result<Vec<Found>> {
 }
 
 fn read(root: &Path, found: Vec<Found>, before: &Files, stamps: &Stamps) -> Result<(Files, Stamps)> {
-    let (mut files, mut times) = (Files::new(), Stamps::new());
+    let (mut files, mut times, mut unknown) = (Files::new(), Stamps::new(), vec![]);
     for (p, size, time) in found {
         let Some(name) = p.strip_prefix(root)?.to_str().map(|s| s.replace('\\', "/")) else {
             eprintln!("skipping {}, its name is not valid text", p.display());
             continue;
         };
-        let same = before.get(&name).filter(|b| b.size == size && stamps.get(&name) == Some(&time));
-        let entry = match same {
-            Some(b) => b.clone(),
-            None => entry(&p)?,
-        };
         // Taken before reading, so a change in the meantime shows the next time.
         times.insert(name.clone(), time);
-        files.insert(name, entry);
+        match before.get(&name).filter(|b| b.size == size && stamps.get(&name) == Some(&time)) {
+            Some(b) => _ = files.insert(name, b.clone()),
+            None => unknown.push((name, p)),
+        }
+    }
+    let read = parallel(&unknown, |(_, p)| entry(p));
+    for ((name, _), e) in unknown.into_iter().zip(read) {
+        files.insert(name, e?);
     }
     Ok((files, times))
 }
@@ -161,6 +188,13 @@ pub fn entry(path: &Path) -> Result<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_work_keeps_its_order() {
+        let all: Vec<u64> = (0..1000).collect();
+        assert_eq!(parallel(&all, |n| n * 2), all.iter().map(|n| n * 2).collect::<Vec<_>>());
+        assert!(parallel(&[0u8; 0], |n| *n).is_empty());
+    }
 
     #[test]
     fn secrets_are_known_by_name() {
