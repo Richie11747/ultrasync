@@ -224,6 +224,12 @@ pub fn backup(dir: &Path, bundle: &Path, secrets_allowed: bool, last: Option<&st
     Ok(copy)
 }
 
+/// Whether a file from [`backup`] is of this project: they have a commit in common.
+pub fn is_copy_of(dir: &Path, bundle: &Path) -> bool {
+    let Ok(heads) = std::path::absolute(bundle).map_err(Into::into).and_then(|b| git(dir, &["bundle", "list-heads", &slashes(&b)])) else { return false };
+    heads.lines().filter_map(|l| l.split_whitespace().next()).any(|id| git(dir, &["cat-file", "-e", id]).is_ok())
+}
+
 /// Packs the project that contains `dir`. Changes nothing in it.
 pub fn pack(dir: &Path, bundle: &Path, secrets_allowed: bool) -> Result<Snapshot> {
     let ask = |what: &str| git(dir, &["rev-parse", "--path-format=absolute", what]);
@@ -473,6 +479,17 @@ mod tests {
         assert_eq!(shows("origin/usync-backup/unfinished:new.txt").unwrap(), "new");
         assert_eq!(shows("origin/usync-backup/stash-1^3:x.txt").unwrap(), "one");
         assert!(shows("origin/usync-backup/unfinished:.env").is_err() && shows("origin/usync-backup/stash-0").is_err());
+
+        // Another project may have the same name, and must not replace this one.
+        assert!(is_copy_of(&p, &bundle));
+        let other = d.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let other = project(&other);
+        write(&other, "a.txt", "something else\n");
+        commit(&other, "second");
+        assert!(!is_copy_of(&other, &d.path().join("nothing.bundle")));
+        backup(&other, &d.path().join("other.bundle"), false, None).unwrap();
+        assert!(!is_copy_of(&p, &d.path().join("other.bundle")));
 
         // Without a change there is nothing to write, and any change counts.
         fs::remove_file(&bundle).unwrap();

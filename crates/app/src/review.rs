@@ -124,6 +124,22 @@ fn backups() -> Result<PathBuf> {
     Ok(paths::profile().context("no profile")?.join("UltraSync backup"))
 }
 
+/// Puts a finished file in place of an old one, which stays whole until then, also
+/// when the disk is full.
+fn replace(new: &Path, to: &Path) -> Result<()> {
+    if std::fs::rename(new, to).is_err() {
+        // It is on another disk. Files with this ending are never shared.
+        let tmp = to.with_extension("tmp");
+        let done = std::fs::copy(new, &tmp).and_then(|_| std::fs::rename(&tmp, to));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        done?;
+        std::fs::remove_file(new)?;
+    }
+    Ok(())
+}
+
 fn same(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b)
 }
@@ -200,7 +216,10 @@ impl Review {
             let mut list = self.list.lock().unwrap();
             ensure!(!list.iter().any(|p| same(&p.dir, dir)), "ALREADY_ADDED: this project is already here");
             let base = dir.file_name().context("NOT_PROJECT: this is a whole disk")?.to_string_lossy().into_owned();
-            let taken = |f: &str| list.iter().any(|p| p.file.eq_ignore_ascii_case(f));
+            // Also by a project of the same name that is no longer here, but its copy is.
+            let folder = backups()?;
+            let left = |f: &str| folder.join(f).exists() && !snapshot::is_copy_of(dir, &folder.join(f));
+            let taken = |f: &str| list.iter().any(|p| p.file.eq_ignore_ascii_case(f)) || left(f);
             let file = (1..).map(|i| if i == 1 { format!("{base}.bundle") } else { format!("{base}-{i}.bundle") }).find(|f| !taken(f)).context("no name")?;
             let new = Project { dir: dir.into(), auto: !steps.is_empty(), steps, running: None, checked: None, error: None, backup: git, file, backed: None, backup_error: None };
             list.push(new);
@@ -422,8 +441,7 @@ impl Review {
         let copy = snapshot::backup(&p.dir, &new, secrets, last)?;
         let mut at = p.backed.as_ref().map_or(0, |b| b.at);
         if new.exists() {
-            std::fs::copy(&new, &to).with_context(|| format!("writing {}", to.display()))?;
-            let _ = std::fs::remove_file(&new);
+            replace(&new, &to).with_context(|| format!("writing {}", to.display()))?;
             at = clock::now_ms();
         }
         self.change(&p.dir, |p| {

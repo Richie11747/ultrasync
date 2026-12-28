@@ -133,6 +133,26 @@ fn a_project_is_checked_repaired_and_backed_up() {
     laptop.ask(json!({ "do": "review_remove", "dir": project })).unwrap();
     assert_eq!(laptop.ask(json!({ "do": "state" })).unwrap()["review"], json!([]));
 
+    // Another project of the same name does not replace the copy that stayed, and
+    // the first one finds its own again.
+    let kept = fs::read(&bundle).unwrap();
+    let namesake = dir.join("elsewhere").join("project");
+    fs::create_dir_all(&namesake).unwrap();
+    git(&namesake, &["init", "-q", "-b", "main"]);
+    fs::write(namesake.join("a.txt"), "x").unwrap();
+    git(&namesake, &["add", "-A"]);
+    git(&namesake, &["-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qm", "another"]);
+    for (dir, file) in [(&namesake, "project-2.bundle"), (&project, "project.bundle")] {
+        laptop.ask(json!({ "do": "review_add", "dir": dir })).unwrap();
+        laptop.until("its backup", |s| !view(s)["backed"].is_null());
+        let saved: Value = serde_json::from_slice(&fs::read(laptop.home.path().join("review.json")).unwrap()).unwrap();
+        assert_eq!(saved[0]["file"], file);
+        if dir == &namesake {
+            assert!(kept == fs::read(&bundle).unwrap(), "the copy of the first project was replaced");
+        }
+        laptop.ask(json!({ "do": "review_remove", "dir": dir })).unwrap();
+    }
+
     // A password in git stops the backup, until someone allows it.
     let open = dir.join("open");
     fs::create_dir(&open).unwrap();

@@ -25,6 +25,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use usync_core::{
+    config::write_json,
     protocol::{OpenKind, Reply, Run, Step, TaskInfo, TaskState, HEARTBEAT_LIMIT},
     Home, Peer,
 };
@@ -93,19 +94,27 @@ pub(crate) fn lock(base: &Path) -> Result<fs::File> {
     Ok(lock)
 }
 
+/// A damaged file is put aside: one lost task must not stop all the others on a
+/// PC where nobody sits.
 fn load(base: &Path) -> Result<Option<Task>> {
-    match fs::read(base.join("task.json")) {
-        Ok(b) => Ok(Some(serde_json::from_slice(&b).context("a task file is damaged")?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    let file = base.join("task.json");
+    let data = match fs::read(&file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    match serde_json::from_slice(&data) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) => {
+            eprintln!("{} is damaged and was put aside: {e}", file.display());
+            fs::rename(&file, base.join("task.damaged"))?;
+            Ok(None)
+        }
     }
 }
 
 fn save(base: &Path, task: &Task) -> Result<()> {
-    let tmp = base.join("task.tmp");
-    fs::write(&tmp, serde_json::to_vec(task)?)?;
-    fs::rename(tmp, base.join("task.json"))?;
-    Ok(())
+    write_json(&base.join("task.json"), task)
 }
 
 /// A new command would mix its changes with those of a waiting result.
@@ -134,7 +143,10 @@ pub fn resume(home: &Home) -> Result<()> {
     old.reverse();
     for (base, task) in old {
         if task.code.is_none() && (task.shift || task.quiet || !task.begun) && running(&task.id).is_none() {
-            begin(home.clone(), base.clone(), lock(&base)?, task);
+            match lock(&base) {
+                Ok(l) => begin(home.clone(), base.clone(), l, task),
+                Err(e) => eprintln!("task {}: {e:#}", task.id),
+            }
         }
     }
     Ok(())
@@ -409,4 +421,41 @@ pub async fn cancel_there(way: Way<'_>, peer: &Peer, id: &str) -> Result<()> {
 /// Asks a shift to pack what it has and end. Its result comes as usual.
 pub async fn finish_there(way: Way<'_>, peer: &Peer, id: &str) -> Result<()> {
     way.open(peer, OpenKind::Finish { task: id.into() }).await.map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_task_does_not_stop_the_others() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Home::open(Some(d.path().into())).unwrap();
+        let place = |name: &str| {
+            let base = home.work().unwrap().join(name);
+            fs::create_dir_all(&base).unwrap();
+            base
+        };
+        let (good, bad) = (place("good"), place("bad"));
+        let task = Task {
+            id: "0123456789abcdef".into(),
+            line: "x".into(),
+            get: vec![],
+            files: Files::new(),
+            stamps: Stamps::new(),
+            started: 1,
+            begun: true,
+            shift: false,
+            steps: vec![],
+            quiet: false,
+            codes: vec![],
+            code: Some(0),
+        };
+        save(&good, &task).unwrap();
+        // What Windows leaves of a new file when the power goes off.
+        fs::write(bad.join("task.json"), [0; 200]).unwrap();
+        assert_eq!(list(&home).unwrap().len(), 1);
+        ensure_collected(&bad).unwrap();
+        assert!(bad.join("task.damaged").exists() && ensure_collected(&good).is_err());
+    }
 }
