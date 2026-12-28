@@ -3,7 +3,11 @@
 //! It shows who is online, carries short [`Note`]s, and gives a way to reach a
 //! PC whose firewall lets nobody in: that PC is asked to connect to us, and the
 //! roles on the new connection are then swapped.
-use crate::{client, frame, Stream};
+use crate::{
+    client, frame,
+    nearby::{self, Place},
+    Stream,
+};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{HashMap, HashSet},
@@ -14,7 +18,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot, Notify},
@@ -31,6 +35,8 @@ use usync_core::{
 const SEEN: &str = "seen.json";
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// How often the whole network is searched for a PC that does not answer.
+const SEARCH: Duration = Duration::from_secs(600);
 const REVERSE_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Debug)]
@@ -57,6 +63,7 @@ pub struct Links {
     live: Mutex<HashMap<Fingerprint, Vec<Live>>>,
     waiting: Mutex<HashMap<u64, (Fingerprint, oneshot::Sender<Stream>)>>,
     errors: Mutex<HashMap<Fingerprint, String>>,
+    places: Mutex<HashMap<Fingerprint, Place>>,
     events: broadcast::Sender<Event>,
     handler: OnceLock<Handler>,
     ids: AtomicU64,
@@ -74,6 +81,7 @@ impl Links {
             live: Default::default(),
             waiting: Default::default(),
             errors: Default::default(),
+            places: Default::default(),
             events: broadcast::channel(256).0,
             handler: OnceLock::new(),
             ids: AtomicU64::new(1),
@@ -128,6 +136,20 @@ impl Links {
     /// Why the last attempt to reach this PC failed.
     pub fn error(&self, who: Fingerprint) -> Option<String> {
         self.errors.lock().unwrap().get(&who).cloned()
+    }
+
+    /// Whether the network card of a PC that does not answer is in this network.
+    /// `None` if that is not known.
+    pub fn place(&self, who: Fingerprint) -> Option<Place> {
+        self.places.lock().unwrap().get(&who).copied()
+    }
+
+    /// Looks for the network card of a PC that does not answer: where it was found
+    /// last, and with `everywhere` in the whole network.
+    pub async fn look(&self, peer: &Peer, everywhere: bool) -> Option<Place> {
+        let macs = self.last_seen(peer.fingerprint)?.macs;
+        let addr = moved(&peer.addr, self.place(peer.fingerprint)).unwrap_or_else(|| peer.addr.clone());
+        tokio::task::spawn_blocking(move || nearby::find(&macs, &addr, everywhere)).await.ok()?
     }
 
     /// Latest numbers of this PC.
@@ -209,6 +231,7 @@ impl Links {
                         me.keep(p.fingerprint).await;
                         running.lock().unwrap().remove(&p.fingerprint);
                         me.errors.lock().unwrap().remove(&p.fingerprint);
+                        me.places.lock().unwrap().remove(&p.fingerprint);
                     });
                 }
             }
@@ -218,12 +241,38 @@ impl Links {
     /// Reconnects to one PC until it is unpaired.
     async fn keep(self: &Arc<Self>, who: Fingerprint) {
         let mut wait = RETRY_FIRST;
+        let mut searched: Option<Instant> = None;
         loop {
             let Some(peer) = self.home.peers().unwrap_or_default().into_iter().find(|p| p.fingerprint == who) else { return };
             if !self.online(who) {
-                match client::open(&self.home, &peer, OpenKind::Link).await {
+                let mut link = client::open(&self.home, &peer, OpenKind::Link).await;
+                if link.is_err() {
+                    let everywhere = searched.is_none_or(|s| s.elapsed() > SEARCH);
+                    let place = self.look(&peer, everywhere).await;
+                    if everywhere {
+                        searched = Some(Instant::now());
+                    }
+                    let addr = moved(&peer.addr, place);
+                    if let Some(addr) = &addr {
+                        // Some routers and firewalls stop mDNS, so this may be the only way to it.
+                        let there = Peer { addr: addr.clone(), ..peer.clone() };
+                        if let Ok(l) = client::open(&self.home, &there, OpenKind::Link).await {
+                            let _ = self.home.move_peer(who, addr);
+                            link = Ok(l);
+                        }
+                    }
+                    let mut places = self.places.lock().unwrap();
+                    match place {
+                        // Only the search of the whole network can tell that it is not there.
+                        Some(Place::Gone) if !everywhere && matches!(places.get(&who), Some(Place::Here(_))) => searched = None,
+                        Some(p) if link.is_err() && !self.online(who) => _ = places.insert(who, p),
+                        _ => _ = places.remove(&who),
+                    }
+                }
+                match link {
                     Ok((s, _)) => {
                         wait = RETRY_FIRST;
+                        searched = None;
                         self.errors.lock().unwrap().remove(&who);
                         let _ = self.live_until_gone(s, who, false).await;
                     }
@@ -235,7 +284,7 @@ impl Links {
             }
             tokio::select! {
                 _ = sleep(wait) => {}
-                _ = self.retry.notified() => {}
+                _ = self.retry.notified() => searched = None,
             }
         }
     }
@@ -266,6 +315,7 @@ impl Links {
             links.len() == 1
         };
         self.errors.lock().unwrap().remove(&who);
+        self.places.lock().unwrap().remove(&who);
         if first {
             let _ = self.events.send(Event::Up(who));
         }
@@ -331,6 +381,17 @@ impl Links {
     }
 }
 
+/// Where to try a PC whose network card has another address now.
+fn moved(addr: &str, place: Option<Place>) -> Option<String> {
+    let Some(Place::Here(ip)) = place else { return None };
+    let mut to: std::net::SocketAddr = addr.parse().ok()?;
+    if to.ip() == ip {
+        return None;
+    }
+    to.set_ip(ip.into());
+    Some(to.to_string())
+}
+
 /// Whether the user of this PC is logged in to Claude Code.
 fn claude_login() -> bool {
     let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| Some(paths::profile()?.join(".claude")));
@@ -352,4 +413,18 @@ fn random() -> Result<u64> {
     let mut b = [0; 8];
     getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     Ok(u64::from_le_bytes(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tries_a_new_address_only_after_a_move() {
+        let here = |ip: &str| Some(Place::Here(ip.parse().unwrap()));
+        assert_eq!(moved("192.168.0.160:47800", here("192.168.0.77")).as_deref(), Some("192.168.0.77:47800"));
+        assert_eq!(moved("192.168.0.160:47800", here("192.168.0.160")), None);
+        assert_eq!(moved("192.168.0.160:47800", Some(Place::Gone)), None);
+        assert_eq!(moved("192.168.0.160:47800", None), None);
+    }
 }

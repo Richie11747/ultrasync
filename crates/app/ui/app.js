@@ -279,7 +279,14 @@ function link(p) {
     ${pc(p.name, s?.system, p.online ? s?.system.cpu ?? L("Connected", "Pripojený") : silent(p) ? L("Asleep", "Spí") : L("Off, or UltraSync is not open there", "Vypnutý alebo tam nebeží UltraSync"), p.online, button)}</div>
     ${bringing(p)}
     ${old && !silent(p) && html`<div class="note warn"><div class="grow">${explain(p.error)}</div><button class="btn" ${act("page", { page: "settings" })}>${L("Update", "Aktualizovať")}</button></div>`}
-    ${!p.online && !old && html`<div class="row soft small"><span class="grow">${L("What you send or start now waits and goes as soon as it is on.", "Čo teraz pošleš alebo spustíš, počká a odíde, len čo sa zapne.")}</span><button class="btn plain" ${act("retry")}>${L("Connect now", "Spojiť hneď")}</button></div>`}</div>`;
+    ${!p.online && !old && html`<div class="row soft small"><span class="grow">${absent(p)}${L("What you send or start now waits and goes as soon as it is on.", "Čo teraz pošleš alebo spustíš, počká a odíde, len čo sa zapne.")}</span><button class="btn plain" ${act("retry")}>${L("Connect now", "Spojiť hneď")}</button></div>`}</div>`;
+}
+
+/** What is known about a PC that does not answer. */
+function absent(p) {
+  if (silent(p) || !p.place) return;
+  if (p.place.here) return html`<b>${L("It is in this network, but UltraSync does not answer there.", "Je v tejto sieti, ale UltraSync na ňom neodpovedá.")}</b> ${L("Open UltraSync on it. If its screen is dark, it is only asleep: choose Wake up.", "Otvor na ňom UltraSync. Ak má tmavú obrazovku, iba spí: zvoľ Zobudiť.")}<br>`;
+  return html`<b>${L("It cannot be seen in this network.", "V tejto sieti ho nevidno.")}</b> ${L("Try Wake up. If that does not help, turn it on with its button and check that its cable goes to the same router as this PC.", "Skús Zobudiť. Ak to nepomôže, zapni ho tlačidlom a skontroluj, či jeho kábel vedie do toho istého routera ako tento PC.")}<br>`;
 }
 
 /** What a silent PC is just getting from here. Nobody has to do anything about it. */
@@ -637,10 +644,10 @@ const dialogs = {
   power(d) {
     const p = S.peers.find((p) => p.id === d.peer);
     if (!p) return null;
-    if (!p.online) return html`<h2>${L(`Wake up ${p.name}`, `Zobudiť ${p.name}`)}</h2><p>${L("Sends a signal over the network cable. It works only if “Wake on LAN” is turned on in the BIOS of that PC.", "Pošle signál cez sieťový kábel. Funguje, len ak má ten PC v BIOS-e zapnuté „Wake on LAN“.")}</p>
+    if (!p.online) return html`<h2>${L(`Wake up ${p.name}`, `Zobudiť ${p.name}`)}</h2><p>${L("Sends a signal over the network cable. It works from sleep, if “Wake on LAN” is turned on in the BIOS of that PC. A PC that was shut down usually needs its button.", "Pošle signál cez sieťový kábel. Funguje zo spánku, ak má ten PC v BIOS-e zapnuté „Wake on LAN“. Vypnutý PC treba väčšinou zapnúť tlačidlom.")}</p>
       <div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button><button class="btn main" ${act("wake", { peer: p.id })}>${L("Wake up", "Zobudiť")}</button></div>`;
     const b = (action, text) => html`<button class="btn large" ${act("power_act", { peer: p.id, action })}${p.stats?.helper ? "" : new Raw(" disabled")}>${text}</button>`;
-    return html`<h2>${p.name}</h2>${!p.stats?.helper && html`<p class="state warn wide">${explain("HELPER_OFF")}</p>`}<p class="soft">${L("Restart and shutdown start after 30 seconds. Unsaved work on that PC is lost.", "Reštart a vypnutie začnú po 30 sekundách. Neuložená práca na tom PC sa stratí.")}</p>
+    return html`<h2>${p.name}</h2>${!p.stats?.helper && html`<p class="state warn wide">${explain("HELPER_OFF")}</p>`}<p class="soft">${L("Restart and shutdown start after 30 seconds. Unsaved work on that PC is lost. After Shut down you may have to turn it on by hand; after Sleep it can be woken up from here.", "Reštart a vypnutie začnú po 30 sekundách. Neuložená práca na tom PC sa stratí. Po vypnutí ho možno budeš musieť zapnúť ručne, po uspaní sa dá zobudiť odtiaľto.")}</p>
       <div class="wrap">${b("sleep", L("Sleep", "Uspať"))}${b("restart", L("Restart", "Reštartovať"))}${b("shutdown", L("Shut down", "Vypnúť"))}</div><div class="end"><button class="btn" ${act("close")}>${L("Cancel", "Zrušiť")}</button></div>`;
   },
   pair() {

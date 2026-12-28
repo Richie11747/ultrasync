@@ -15,7 +15,11 @@ use usync_core::{
     Home, Peer,
 };
 use usync_jobs::run::{self, Note, Screen};
-use usync_net::client::{self, Way};
+use usync_net::{
+    client::{self, Way},
+    links::Links,
+    nearby::Place,
+};
 
 /// Joins two Windows PCs. Without a command, UltraSync.exe opens the window.
 #[derive(Parser)]
@@ -381,6 +385,11 @@ async fn status(home: &Home) -> Result<()> {
             Err(e) => {
                 unreachable += 1;
                 println!("{}: offline, {e:#}", peer.name);
+                match Links::new(home.clone()).look(&peer, true).await {
+                    Some(Place::Here(ip)) => println!("  Its network card answers at {ip}, so it is asleep or UltraSync is closed there."),
+                    Some(Place::Gone) => println!("  Its network card does not answer in this network: it is off or asleep, without a cable, or in another network."),
+                    None => {}
+                }
             }
         }
     }

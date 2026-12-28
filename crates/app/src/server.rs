@@ -182,7 +182,8 @@ impl App {
                 let s = hub.links.stats(p.fingerprint).or_else(|| hub.links.last_seen(p.fingerprint));
                 json!({
                     "id": p.fingerprint, "name": s.as_ref().map_or(p.name, |s| s.name.clone()), "addr": p.addr,
-                    "online": online, "stats": s, "error": hub.links.error(p.fingerprint), "step": self.care.step(p.fingerprint),
+                    "online": online, "stats": s, "error": hub.links.error(p.fingerprint),
+                    "place": hub.links.place(p.fingerprint), "step": self.care.step(p.fingerprint),
                 })
             })
             .collect();

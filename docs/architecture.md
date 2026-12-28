@@ -20,6 +20,10 @@ for a terminal. There is no master: whoever starts a task coordinates it.
 - **One lasting link per pair**, for the state of both PCs and short notes such as
   "this folder changed". Everything else gets its own connection when needed. A PC
   that moved is found again by its fingerprint.
+- **A PC that does not answer is looked for by its network card** too. The card answers
+  even when UltraSync is closed or a firewall lets nobody in, so the window can say
+  whether the PC is missing or only UltraSync. It also finds a PC that moved where mDNS
+  does not work. This happens only in the network where the PC was last.
 - **One open firewall is enough.** If only A can reach B, B asks over the link and
   A opens the connection for it.
 - **A command runs in a mirror of the project.** File lists are compared by BLAKE3

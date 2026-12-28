@@ -136,7 +136,9 @@ Druhý PC sa použije, len keď je tento vyťažený.
 |---|---|
 | PC sa nenájdu | Na oboch klikni na **Povoliť**. Potom skús zadať adresu ručne. |
 | Dvojklik ukáže starú verziu | Stará ešte beží. Pri hodinách klikni pravým na jej ikonu → **Ukončiť** a otvor novú. Od verzie 0.8 sa to stane samo. |
-| Druhý PC je vypnutý, hoci beží | Musí na ňom bežať UltraSync a PC nesmie spať. |
+| „Je v tejto sieti, ale UltraSync na ňom neodpovedá“ | Otvor na ňom UltraSync. Ak má tmavú obrazovku, iba spí: klikni na **Zobudiť**. |
+| „V tejto sieti ho nevidno“ | Skús **Zobudiť**. Ak nepomôže, zapni ho tlačidlom a skontroluj, či jeho kábel vedie do toho istého routera. |
+| Vypnutý PC sa nedá zobudiť | Po vypnutí to Windows nepodporuje. Nabudúce ho radšej **uspi**. |
 | Rôzne verzie | Na oboch: **Nastavenia** → **Hľadať aktualizáciu** → **Reštartovať UltraSync**. |
 | Pomalé spojenie | **Nastavenia** → **Skontrolovať**. Pri 100 Mbit/s vymeň kábel alebo port. |
 | Port používa iný program | Zavri staré čierne okno `usync`. |

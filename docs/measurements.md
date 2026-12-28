@@ -78,6 +78,20 @@ all branches, tags and unfinished files.
 in 155 s, all 55 attempts of a harmful command were made, going back from a version that
 cannot reach its owner took 149 s, and Windows was as before at the end.
 
+## A faster check instead of a second PC
+
+On 2026-12-28 the typecheck of the project from the big check (three runs each, on this
+PC, nothing else changed):
+
+| Compiler | Time |
+|---|---|
+| TypeScript 5.9.3 | 16 to 23 s |
+| TypeScript 7.1.2, written in Go | 1.6 to 2.9 s |
+
+Both found the same four mistakes in a file made for that. An older PC cannot be faster
+than this by doing the typecheck ahead, so with TypeScript 7 that is not worth it.
+typescript-eslint 8.78 does not take TypeScript 7 yet, so a project needs both for now.
+
 ## Two real PCs
 
 So far only this: a desktop with an i5-6400 (4 cores, 8 GB, still with version 0.6.0)
