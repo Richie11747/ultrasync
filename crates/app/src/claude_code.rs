@@ -77,8 +77,8 @@ fn put_stand_ins(home: &Home) -> Result<()> {
 /// PowerShell does not take over a changed PATH.
 const TELL: &str = "UltraSync: a second PC helps with the checks of this project. Run npm and npx checks in the Bash tool, not in PowerShell, and run usync check there before you say that a change is finished.";
 
-/// A command for the shell of Claude Code that puts our folder before all others.
-fn hook(bin: &Path) -> String {
+/// Puts our folder before all others in the shell of Claude Code.
+fn export(bin: &Path) -> String {
     let path = bin.to_string_lossy().replace('\\', "/");
     let path = match path.split_once(":/") {
         Some((disk, rest)) => format!("/{}/{rest}", disk.to_lowercase()),
@@ -86,7 +86,12 @@ fn hook(bin: &Path) -> String {
     };
     // Inside of quotes that are inside of other quotes.
     let path = path.replace('$', "\\$").replace('`', "\\`").replace('\'', "'\\''");
-    format!("echo 'export PATH=\"{path}:$PATH\"' >> \"$CLAUDE_ENV_FILE\"; if [ -f package.json ]; then echo '{TELL}'; fi {MARK}")
+    format!("echo 'export PATH=\"{path}:$PATH\"' >> \"$CLAUDE_ENV_FILE\"")
+}
+
+/// The command that Claude Code runs at the start of a session.
+fn hook(bin: &Path) -> String {
+    format!("{}; if [ -f package.json ]; then echo '{TELL}'; fi {MARK}", export(bin))
 }
 
 fn is_ours(hook: &Value) -> bool {
@@ -132,10 +137,17 @@ fn read_settings(file: &Path) -> Result<Value> {
     }
 }
 
-/// Whether Claude Code uses our stand-ins.
-pub fn connected() -> bool {
-    let ours = || Some(read_settings(&folder().ok()?.join("settings.json")).ok()?["hooks"]["SessionStart"].as_array()?.iter().any(|g| g["hooks"].as_array().is_some_and(|l| l.iter().any(is_ours))));
-    ours().unwrap_or(false)
+/// Whether Claude Code uses the stand-ins of this home. Another one, for example of a
+/// trial, must not take them over at its start.
+pub fn connected(home: &Home) -> bool {
+    let Some(settings) = folder().ok().and_then(|d| read_settings(&d.join("settings.json")).ok()) else { return false };
+    leads_to(&settings, &bin(home))
+}
+
+fn leads_to(settings: &Value, bin: &Path) -> bool {
+    let path = export(bin);
+    let ours = |h: &Value| is_ours(h) && h["command"].as_str().is_some_and(|c| c.starts_with(&path));
+    settings["hooks"]["SessionStart"].as_array().is_some_and(|l| l.iter().any(|g| g["hooks"].as_array().is_some_and(|l| l.iter().any(ours))))
 }
 
 /// Turns the connection on or off. Blocking.
@@ -150,7 +162,8 @@ pub fn connect(home: &Home, on: bool) -> Result<()> {
     if new != old {
         // The settings may be a link to a file elsewhere, which has to stay one.
         let real = fs::canonicalize(&file).unwrap_or(file.clone());
-        if file.exists() {
+        // What was there before us, not one of our own entries.
+        if file.exists() && changed(old.clone(), None)? == old {
             fs::copy(&real, dir.join("settings.before-ultrasync.json")).context("keeping the old settings")?;
         }
         usync_core::config::write_json(&real, &new)?;
@@ -174,7 +187,7 @@ pub fn connect(home: &Home, on: bool) -> Result<()> {
 
 /// After an update all of it has to be this version too. Blocking.
 pub fn refresh(home: &Home) {
-    if connected() {
+    if connected(home) {
         if let Err(e) = connect(home, true) {
             eprintln!("{e:#}");
         }
@@ -197,6 +210,7 @@ mod tests {
         // Another place replaces the old one, and turning it off leaves nothing.
         let again = changed(on, Some(hook(Path::new("D:\\b\\bin")))).unwrap();
         assert_eq!(again["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+        assert!(leads_to(&again, Path::new("D:\\b\\bin")) && !leads_to(&again, Path::new("C:\\a\\bin")) && !leads_to(&theirs, Path::new("D:\\b\\bin")));
         let off = changed(again, None).unwrap();
         assert_eq!(serde_json::to_string(&off).unwrap(), serde_json::to_string(&theirs).unwrap(), "the order counts too");
         let empty = changed(json!({}), Some("x # UltraSync".into())).unwrap();

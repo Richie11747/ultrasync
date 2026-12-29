@@ -167,4 +167,15 @@ fn checks_run_on_both_pcs() {
     laptop.until("the end of the link", |s| s["peers"][0]["online"] == false);
     let out = check();
     assert!(out.status.success() && !text(&out).contains("desktop"), "{}", text(&out));
+
+    // It starts UltraSync if necessary, which must not hold on to the output.
+    laptop.kill();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_usync"));
+    c.arg("--home").arg(laptop.home.path()).arg("check").current_dir(&p).env("CLAUDE_CONFIG_DIR", dir.join("claude"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(c.output().unwrap()));
+    let out = rx.recv_timeout(Duration::from_secs(60));
+    let _ = usync_app::ask_running(&laptop.home, &json!({ "do": "quit" }), Duration::from_secs(10));
+    let out = out.expect("somebody still holds the output");
+    assert!(out.status.success() && text(&out).contains("All 3"), "{}", text(&out));
 }

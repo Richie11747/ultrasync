@@ -204,7 +204,7 @@ impl App {
                 "name": c.name, "system": hub.links.system(), "firewall": self.firewall.load(Ordering::Relaxed),
                 "port_error": *self.port_error.lock().unwrap(), "autostart": Shortcut::Startup.exists(), "send_to": Shortcut::SendTo.exists(),
                 "clipboard": c.clipboard, "helper": c.helper, "inbox": c.inbox()?,
-                "secrets_from": c.secrets_from, "wake": c.wake, "claude": claude_code::connected(),
+                "secrets_from": c.secrets_from, "wake": c.wake, "claude": claude_code::connected(&self.hub.home),
             },
             "peers": peers,
             "pairing": { "step": step, "found": found },

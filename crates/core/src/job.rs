@@ -2,16 +2,17 @@ use anyhow::{ensure, Result};
 use std::{
     io::Error,
     mem::size_of,
+    process::Stdio,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree, HANDLE},
+    Foundation::{CloseHandle, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
     },
     System::{
-        Console::GetConsoleWindow,
+        Console::{GetConsoleWindow, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         JobObjects::*,
         Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED},
         Threading::{GetCurrentProcess, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW},
@@ -32,6 +33,15 @@ pub fn detached(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut c = std::process::Command::new(program);
     c.creation_flags(no_window() | CREATE_BREAKAWAY_FROM_JOB);
+    // Whoever reads our output waits until nobody can write to it any more. A program
+    // that goes on must not get hold of it, neither as its own output nor by the way,
+    // as Windows passes on every handle that allows it.
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: only changes a flag of our own handle, and fails if there is none.
+        // Others that we start later still get it: Rust makes a copy for them.
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
     c
 }
 
