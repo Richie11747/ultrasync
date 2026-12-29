@@ -1,5 +1,6 @@
 //! The command line. `UltraSync.exe` and `usync.exe` are the same program; the
 //! first one opens a window, the second one belongs to a terminal.
+mod check;
 mod stand_in;
 
 use anyhow::{bail, Result};
@@ -50,6 +51,15 @@ enum Command {
         get: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Run all checks of this project on both PCs at once.
+    ///
+    /// Types, lint, format and tests, or what is chosen for the project in the
+    /// window. Shows what failed, and ends with 1 if anything did.
+    Check {
+        /// Project folder, instead of the current one.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
     },
     /// Let Claude Code go on with this project on the other PC.
     ///
@@ -248,6 +258,10 @@ pub fn main(window: bool) -> Result<()> {
             Ok(())
         }
         Command::Status => tokio::runtime::Runtime::new()?.block_on(status(&home)),
+        Command::Check { dir } => {
+            usync_core::job::end_children_with_us()?;
+            std::process::exit(i32::from(!check::run(&home, &std::path::absolute(dir)?)?))
+        }
         Command::Run { auto, dir, get, command } => {
             usync_core::job::end_children_with_us()?;
             let line = command_line(&command);

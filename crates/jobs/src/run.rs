@@ -2,6 +2,7 @@
 //! output appears here, and files it created or changed come back.
 use crate::{
     project::{self, Entry, Files, Stamps},
+    steps::Steps,
     task,
     worker::{shell, Event, Running, Work},
     Wire,
@@ -39,6 +40,8 @@ const SMALL: u64 = 1 << 20;
 const WRITERS: usize = 16;
 /// Files read at once. Up to three times as many wait in memory, each at most 1 MiB.
 const READERS: usize = 32;
+/// Output of one step for someone who waits for it.
+const MAX_STEP: usize = 1 << 20;
 /// Keeps a `Need` message below the frame limit.
 const NEED_CHUNK: usize = 5000;
 
@@ -157,7 +160,7 @@ pub(crate) async fn fetch_missing(s: &mut dyn Wire, root: &Path, wanted: &Files,
 /// Agent side.
 pub(crate) async fn serve(home: &Home, s: &mut dyn Wire, run: Run) -> Result<()> {
     ensure!(run.project.len() == 32 && run.project.bytes().all(|b| b.is_ascii_hexdigit()), "bad project id");
-    ensure!(run.task.is_some() || !run.shift && !run.quiet && run.steps.is_empty(), "this goes on without the client");
+    ensure!(run.task.is_some() || !run.shift && !run.quiet, "this goes on without the client");
     let base = home.work()?.join(&run.project);
     let root = base.join("files");
     fs::create_dir_all(&root)?;
@@ -194,10 +197,10 @@ pub(crate) async fn serve(home: &Home, s: &mut dyn Wire, run: Run) -> Result<()>
         return frame::write(s, &Reply::Ok).await;
     }
     println!("running for a paired PC: {}", run.line);
-    let code = execute(home, s, run.line, &root).await?;
+    let (code, steps) = if run.steps.is_empty() { (execute(home, s, run.line, &root).await?, vec![]) } else { execute_steps(home, s, &run.steps, &root).await? };
     println!("  ended with code {code}");
 
-    send_back(s, &base, &wanted, stamps, &run.get, Reply::Exit { code, steps: vec![] }, false).await
+    send_back(s, &base, &wanted, stamps, &run.get, Reply::Exit { code, steps }, false).await
 }
 
 /// Looks what a command has left in the project, and notes it: what the client
@@ -283,6 +286,22 @@ async fn execute(home: &Home, s: &mut dyn Wire, line: String, dir: &Path) -> Res
     }
 }
 
+/// Runs steps, and tells about each as soon as it ends.
+async fn execute_steps(home: &Home, s: &mut dyn Wire, steps: &[Step], dir: &Path) -> Result<(i32, Vec<i32>)> {
+    let mut codes = std::collections::BTreeMap::new();
+    let mut running = Steps::new(home, dir, steps);
+    while let Some((i, done)) = busy(s, running.next()).await? {
+        let bytes = done.output.len().min(MAX_STEP);
+        let whole = done.whole && bytes == done.output.len();
+        frame::write(s, &Reply::Step { step: i as u32, code: done.code, ms: done.ms, whole, bytes: bytes as u64 }).await?;
+        s.write_all(&done.output[..bytes]).await?;
+        s.flush().await?;
+        codes.insert(i, done.code);
+    }
+    let codes: Vec<i32> = codes.into_values().collect();
+    Ok((codes.iter().copied().find(|c| *c != 0).unwrap_or(0), codes))
+}
+
 /// Attached to errors that happened before the command could do anything.
 #[derive(Debug)]
 pub struct NotStarted;
@@ -297,10 +316,25 @@ impl std::fmt::Display for NotStarted {
 pub trait Screen: Send {
     fn output(&mut self, b: &[u8]) -> Result<()>;
     fn note(&mut self, n: Note);
+    /// One of several steps has ended.
+    fn step(&mut self, _: Ended) -> Result<()> {
+        Ok(())
+    }
     /// Whether files that the command has changed there are put into the project.
     fn keeps_files(&self) -> bool {
         true
     }
+}
+
+/// How one step has ended, see [`Run`].
+pub struct Ended {
+    pub step: usize,
+    pub code: i32,
+    /// Milliseconds.
+    pub ms: u64,
+    pub output: Vec<u8>,
+    /// Nothing of the output is missing.
+    pub whole: bool,
 }
 
 pub enum Note<'a> {
@@ -341,6 +375,11 @@ impl Sent {
     /// Steps that only look at the project, instead of its command.
     pub fn looking(self, steps: Vec<Step>) -> Self {
         Self { steps, quiet: true, ..self }
+    }
+
+    /// Steps instead of its command, about which the screen hears one by one.
+    pub fn stepping(self, steps: Vec<Step>) -> Self {
+        Self { steps, ..self }
     }
 
     /// The same for the same files.
@@ -514,6 +553,12 @@ pub(crate) async fn receive_back(s: &mut Stream, sent: &Sent, screen: &mut impl 
                 let mut buf = vec![0; bytes as usize];
                 timeout(HEARTBEAT_LIMIT, s.read_exact(&mut buf)).await.context("the other PC went silent")??;
                 screen.output(&buf)?;
+            }
+            Reply::Step { step, code, ms, whole, bytes } => {
+                ensure!(bytes <= MAX_STEP as u64, "too much output at once");
+                let mut output = vec![0; bytes as usize];
+                timeout(HEARTBEAT_LIMIT, s.read_exact(&mut output)).await.context("the other PC went silent")??;
+                screen.step(Ended { step: step as usize, code, ms, output, whole })?;
             }
             Reply::Exit { code: c, steps } => {
                 code = Some(c);

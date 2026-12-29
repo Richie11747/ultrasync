@@ -268,6 +268,12 @@ impl Review {
         Ok(())
     }
 
+    /// What is chosen for a project, if it is looked after.
+    pub fn chosen(&self, dir: &Path) -> Option<Vec<String>> {
+        let p = self.all().into_iter().find(|p| same(&p.dir, dir))?;
+        Some(p.steps.into_iter().filter(|s| s.on).map(|s| s.line).collect())
+    }
+
     /// Checks a project at once.
     pub async fn check(self: &Arc<Self>, dir: &Path) -> Result<()> {
         ensure!(self.helper().is_some(), "HELPER_OFF: no other PC works for this one");
@@ -373,7 +379,7 @@ impl Review {
         let Some(peer) = self.helper() else { return Ok(()) };
         let mut lines: Vec<String> = p.steps.iter().filter(|s| s.on).map(|s| s.line.clone()).collect();
         // Tests then do not wait for someone to press a key.
-        let mut steps: Vec<Step> = lines.iter().map(|l| Step { line: format!("set CI=true&& {l}"), needed: false }).collect();
+        let mut steps: Vec<Step> = lines.iter().map(|l| Step { line: format!("set CI=true&& {l}"), needed: false, together: checks::kind_of_line(&p.dir, l) == Some(checks::Kind::Looks) }).collect();
         {
             let mut now = self.now.lock().unwrap();
             let n = now.get_mut(&p.dir).context("GONE")?;
@@ -382,7 +388,7 @@ impl Review {
             n.not_before = Some(Instant::now() + CALM);
             if let Some(mark) = packages::mark(&n.look) {
                 let install = packages::install(&n.look, &mark);
-                steps.insert(0, Step { line: format!("if not exist {mark} ({install})"), needed: true });
+                steps.insert(0, Step { line: format!("if not exist {mark} ({install})"), needed: true, together: false });
                 lines.insert(0, "npm ci".into());
             }
         }

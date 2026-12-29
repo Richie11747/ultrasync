@@ -1,0 +1,152 @@
+//! Checks of one project on two real UltraSync programs: the stand-in for npm, tests
+//! in two parts, and `usync check`.
+use common::Pc;
+use serde_json::{json, Value};
+use std::{fs, path::Path, process::{Command, Output}, time::{Duration, Instant}};
+
+mod common;
+
+/// Stands in for programs from the internet. It fails if `broken-<name>` exists, and
+/// on the other PC also if `slow-there` does.
+const TOOL: &str = r#"#!/usr/bin/env node
+const fs = require("fs"), name = __filename.includes("vitest") ? "vitest" : __filename.includes("eslint") ? "eslint" : "tsc";
+const there = process.cwd().includes("workspaces"), part = process.argv.find((a) => a.startsWith("--shard="));
+const bad = fs.existsSync("broken-" + name) || (name === "vitest" && there && fs.existsSync("slow-there"));
+if (name === "eslint" && there && fs.existsSync("writes")) fs.writeFileSync("report.txt", String(Date.now()));
+setTimeout(() => {
+  if (name === "vitest") console.log(` Test Files  ${bad ? "1 failed | 3" : 4} passed (4)\n      Tests  8 passed (8)`);
+  console.log(`${name} ${part ?? "all"} ${bad ? "is wrong" : "is fine"}, ${there ? "there" : "here"}`);
+  process.exit(bad ? 1 : 0);
+}, name === "vitest" ? (part ? 1500 : 3000) : 300);
+"#;
+
+fn text(o: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+fn project(dir: &Path) {
+    for name in ["tsc", "eslint", "vitest"] {
+        let tool = dir.join("tools").join(name);
+        fs::create_dir_all(&tool).unwrap();
+        // Compared by their words, and "there" is not among those that count.
+        let code = if name == "vitest" { TOOL.into() } else { TOOL.replace(", ${there ? \"there\" : \"here\"}", "") };
+        fs::write(tool.join("x.js"), code).unwrap();
+        fs::write(tool.join("package.json"), json!({ "name": name, "version": "1.0.0", "bin": { name: "x.js" } }).to_string()).unwrap();
+    }
+    let about = json!({
+        "name": "p", "version": "1.0.0",
+        "scripts": { "typecheck": "tsc --noEmit", "lint": "eslint", "test": "vitest run", "build": "node -e \"process.exit(5)\"" },
+        "devDependencies": { "tsc": "file:tools/tsc", "eslint": "file:tools/eslint", "vitest": "file:tools/vitest" },
+    });
+    fs::write(dir.join("package.json"), about.to_string()).unwrap();
+    let out = Command::new("cmd.exe").args(["/d", "/c", "npm install --offline --no-audit --no-fund"]).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+fn known(laptop: &Pc, line: &str) -> Value {
+    let s = laptop.ask(json!({ "do": "state" })).unwrap();
+    s["checks"].as_array().unwrap().iter().find(|k| k["line"] == line).cloned().unwrap_or_default()
+}
+
+fn until(what: &str, f: impl Fn() -> bool) {
+    let begin = Instant::now();
+    while !f() {
+        assert!(begin.elapsed() < Duration::from_secs(60), "waited too long: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn checks_run_on_both_pcs() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let p = dir.join("project");
+    fs::create_dir(&p).unwrap();
+    fs::create_dir(dir.join("claude")).unwrap();
+    project(&p);
+    let (mut laptop, mut desktop) = (Pc::new(dir, "laptop", 47970), Pc::new(dir, "desktop", 47980));
+    laptop.home.save_peer(desktop.peer()).unwrap();
+    desktop.home.save_peer(laptop.peer()).unwrap();
+    laptop.start();
+    desktop.start();
+    laptop.until("the link", |s| s["peers"][0]["online"] == true && s["peers"][0]["stats"]["helper"] == true);
+
+    let check = || Command::new(env!("CARGO_BIN_EXE_usync")).arg("--home").arg(laptop.home.path()).arg("check").current_dir(&p).output().unwrap();
+    // Until both PCs have said the same twice, everything runs here too.
+    for round in 1..=2u32 {
+        let out = check();
+        assert!(out.status.success() && !text(&out).contains("desktop"), "{}", text(&out));
+        for line in ["npm run typecheck", "npm run lint", "npm run test"] {
+            until(line, || known(&laptop, line)["same"].as_u64() >= Some(round.into()));
+        }
+        // Something else than the last time, so that nothing is ready.
+        fs::write(p.join("a.ts"), round.to_string()).unwrap();
+    }
+    let out = check();
+    let said = text(&out);
+    assert!(out.status.success() && said.contains("All 3 checks are fine"), "{said}");
+    assert!(said.contains("npm run typecheck (desktop") && said.contains("npm run lint (desktop"), "{said}");
+    assert!(!said.contains("npm run build"), "nobody asked for a build: {said}");
+
+    // Mistakes are found, wherever the check ran. Tests that fail there run here again.
+    fs::write(p.join("broken-tsc"), "").unwrap();
+    fs::write(p.join("slow-there"), "").unwrap();
+    let out = check();
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("tsc all is wrong") && said.contains("1 of them failed: npm run typecheck."), "{said}");
+    fs::remove_file(p.join("broken-tsc")).unwrap();
+    fs::remove_file(p.join("slow-there")).unwrap();
+
+    // The stand-in, as Claude Code calls it.
+    laptop.ask(json!({ "do": "set_claude", "on": true })).unwrap();
+    let npm = |words: &[&str]| {
+        let out = Command::new(laptop.home.path().join("bin/npm.exe")).args(words).current_dir(&p).output().unwrap();
+        (out.status.code(), text(&out))
+    };
+    // Wait for the end of the comparison, which starts from the beginning after a difference.
+    let trusted = |line: &str| known(&laptop, line)["same"].as_u64() >= Some(2);
+    for i in 0..6 {
+        if trusted("npm run test") {
+            break;
+        }
+        fs::write(p.join("a.ts"), format!("again {i}")).unwrap();
+        let before = known(&laptop, "npm run test")["same"].as_u64();
+        npm(&["run", "test"]);
+        until("a comparison", || known(&laptop, "npm run test")["same"].as_u64() > before);
+    }
+    fs::write(p.join("a.ts"), "parts").unwrap();
+    let (code, said) = npm(&["run", "test"]);
+    assert!(code == Some(0) && said.contains("vitest --shard=1/2 is fine, here") && said.contains("vitest --shard=2/2 is fine, there"), "{said}");
+    fs::write(p.join("slow-there"), "").unwrap();
+    let (code, said) = npm(&["run", "test"]);
+    assert!(code == Some(0) && said.contains("vitest --shard=2/2 is fine, here"), "{said}");
+    fs::write(p.join("broken-vitest"), "").unwrap();
+    let (code, said) = npm(&["run", "test"]);
+    assert!(code == Some(1) && said.contains("is wrong, here"), "{said}");
+    fs::remove_file(p.join("slow-there")).unwrap();
+    fs::remove_file(p.join("broken-vitest")).unwrap();
+    // Nobody asks, and it is ready anyway.
+    fs::write(p.join("a.ts"), "ahead").unwrap();
+    std::thread::sleep(Duration::from_secs(14));
+    let begin = Instant::now();
+    let (code, said) = npm(&["run", "typecheck"]);
+    assert!(code == Some(0) && said.contains("exactly these files ahead"), "{said}");
+    let (code, said) = npm(&["run", "test"]);
+    assert!(code == Some(0) && said.contains("exactly these files ahead"), "{said}");
+    assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
+
+    // One that changes files is found among the others, and stays here from then on.
+    fs::write(p.join("writes"), "").unwrap();
+    laptop.ask(json!({ "do": "checks_forget" })).unwrap();
+    let out = check();
+    assert!(out.status.success(), "{}", text(&out));
+    until("the one that writes", || known(&laptop, "npm run lint")["different"] == 3);
+    until("the others", || known(&laptop, "npm run typecheck")["same"] == 1 && known(&laptop, "npm run test")["same"] == 1);
+
+    // Without the other PC everything runs here.
+    desktop.kill();
+    laptop.until("the end of the link", |s| s["peers"][0]["online"] == false);
+    let out = check();
+    assert!(out.status.success() && !text(&out).contains("desktop"), "{}", text(&out));
+}

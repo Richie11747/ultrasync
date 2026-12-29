@@ -278,7 +278,7 @@ mod commands {
         fs::write(dir.join("a.txt"), "mine").unwrap();
         let number = || format!("{:016x}", NUMBER.fetch_add(1, Ordering::Relaxed));
         let look = async |dir: &std::path::Path, steps: &[(&str, bool)]| {
-            let steps = steps.iter().map(|(line, needed)| Step { line: line.to_string(), needed: *needed }).collect();
+            let steps = steps.iter().map(|(line, needed)| Step { line: line.to_string(), needed: *needed, together: false }).collect();
             let (id, sent) = (number(), run::prepare(dir, "look", &[], false).await.unwrap().looking(steps));
             run::start(Way::Direct(&a.home), &b.peer, &sent, &id, &mut Quiet).await.unwrap();
             (id, sent)

@@ -2,8 +2,9 @@
 //! only, and every request needs a random key that only our window knows, so
 //! neither other PCs nor web pages in a browser can use it.
 use crate::{
-    ahead::{Ahead, Said},
+    ahead::{Ahead, Said, Want},
     care::Care,
+    checks,
     claude_code, doctor,
     review::{Choice, Review},
     tasks::Tasks,
@@ -416,7 +417,12 @@ impl App {
             }
             Check { dir, line } => return Ok(json!(self.ahead.ask(&dir, &line).await?)),
             CheckWait { dir, line, key } => return Ok(json!(self.ahead.wait(&dir, &line, &key).await?)),
-            CheckDone { dir, line, key, here, waited, ready } => self.ahead.done(dir, line, key, here, waited, ready),
+            CheckDone { dir, line, key, here, waited, ready, rough } => self.ahead.done(dir, line, key, here, waited, ready, rough),
+            CheckPlan { dir } => {
+                let lines = self.review.chosen(&dir).unwrap_or_else(|| checks::offered(&dir).into_iter().filter(|l| checks::kind_of_line(&dir, l).is_some()).collect());
+                return Ok(json!(self.ahead.plan(&dir, lines).await?));
+            }
+            CheckNow { dir, key, wants } => self.ahead.now(&dir, &key, wants)?,
             ChecksForget => self.ahead.forget(),
             ReviewAdd { dir } => self.review.add(&dir)?,
             ReviewSet { dir, auto, backup, steps } => self.review.set(&dir, auto, backup, steps)?,
@@ -549,7 +555,10 @@ enum Action {
     /// PC say, and how did it end.
     Check { dir: PathBuf, line: String },
     CheckWait { dir: PathBuf, line: String, key: String },
-    CheckDone { dir: PathBuf, line: String, key: String, here: Option<Said>, waited: u64, ready: bool },
+    CheckDone { dir: PathBuf, line: String, key: String, here: Option<Said>, waited: u64, ready: bool, #[serde(default)] rough: bool },
+    /// From `usync check`: what belongs to it, and what the other PC should do of it.
+    CheckPlan { dir: PathBuf },
+    CheckNow { dir: PathBuf, key: String, wants: Vec<Want> },
     ChecksForget,
     /// Projects that the other PC looks after, see `review`.
     ReviewAdd { dir: PathBuf },

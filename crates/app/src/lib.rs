@@ -30,6 +30,7 @@ use usync_core::{
 };
 use usync_service::{install, Place};
 
+pub use ahead::{Plan, Said, Unit, Want};
 pub use claude_code::{STAND_INS, STAND_INS_NOTE};
 pub use server::App;
 
@@ -88,7 +89,7 @@ fn tell_running(home: &Home, request: &Value) -> bool {
 }
 
 /// Starts UltraSync without its window, unless it already runs.
-fn ensure_running(home: &Home) -> Result<()> {
+pub fn ensure_running(home: &Home) -> Result<()> {
     let state = json!({ "do": "state" });
     if tell_running(home, &state) {
         return Ok(());

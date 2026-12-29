@@ -6,11 +6,12 @@ pub mod run;
 pub mod sessions;
 pub mod shift;
 pub mod snapshot;
+mod steps;
 pub mod task;
 pub mod tools;
 pub mod worker;
 
-pub use project::secret;
+pub use project::{parallel, secret};
 
 use anyhow::{bail, Result};
 use tokio::io::{AsyncRead, AsyncWrite};

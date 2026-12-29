@@ -1,6 +1,7 @@
 //! Commands that only look at a project and say what is wrong with it, such as
 //! `tsc --noEmit`. Nothing depends on where they ran, so the other PC can do them
 //! too, even before anyone asks.
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
@@ -26,46 +27,95 @@ fn only_looks(words: &[&str]) -> bool {
     (needs.is_empty() || has(needs)) && !has(more)
 }
 
-/// Whether the text of a script consists only of checks.
-fn script_only_looks(text: &str, extra: &[&str]) -> bool {
+/// What another PC can do instead of this one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// It only looks at the project, and says the same everywhere.
+    #[default]
+    Looks,
+    /// All tests of the project. They can be run in parts, and only a success of
+    /// another PC counts: a slower one may just run out of time.
+    Tests,
+    /// Anything else, for example a build. Nobody runs it without being asked.
+    Other,
+}
+
+/// Whether this runs all tests with Vitest, and nothing that writes a report,
+/// ends early or waits for changes.
+fn all_tests(words: &[&str]) -> bool {
+    matches!(words, ["vitest", "run", rest @ ..] if rest.iter().all(|w| ["--silent", "--no-color"].contains(w)))
+}
+
+/// What the text of a script does, if it is only one of these.
+fn script_kind(text: &str, extra: &[&str]) -> Option<Kind> {
     let parts: Vec<&str> = text.split(" && ").collect();
-    parts.iter().enumerate().all(|(i, part)| {
+    let mut kinds = parts.iter().enumerate().map(|(i, part)| {
         // Anything else that a shell would understand.
         if part.contains(['|', '<', '>', '^', '%', '&', ';', '$', '`', '\n']) {
-            return false;
+            return None;
         }
         let words = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']));
         // npm puts words from its own command line behind the last part.
-        only_looks(&words.chain(extra.iter().copied().filter(|_| i + 1 == parts.len())).collect::<Vec<_>>())
-    })
+        kind_of(&words.chain(extra.iter().copied().filter(|_| i + 1 == parts.len())).collect::<Vec<_>>())
+    });
+    if let [_] = parts[..] {
+        return kinds.next()?;
+    }
+    kinds.all(|k| k == Some(Kind::Looks)).then_some(Kind::Looks)
 }
 
-/// Whether `npm` or `npx` with these words runs only checks. `dir` is where it
-/// was called, and has to be the project itself.
-pub fn is_check(dir: &Path, program: &str, words: &[String]) -> bool {
+fn kind_of(words: &[&str]) -> Option<Kind> {
+    if all_tests(words) { Some(Kind::Tests) } else { only_looks(words).then_some(Kind::Looks) }
+}
+
+/// What `npm` or `npx` with these words does, if another PC can do it too. `dir` is
+/// where it was called, and has to be the project itself.
+pub fn kind(dir: &Path, program: &str, words: &[String]) -> Option<Kind> {
     // The other PC installs the same packages according to this file.
     if !dir.join("package-lock.json").is_file() {
-        return false;
+        return None;
     }
     let words: Vec<&str> = words.iter().map(|w| w.as_str()).collect();
     match program {
         "npx" => {
             let own = words.iter().take_while(|w| ["-y", "--yes", "--no", "--no-install", "--"].contains(w)).count();
             // Without its package, npx would download some version of it.
-            words.get(own).is_some_and(|p| dir.join("node_modules/.bin").join(format!("{p}.cmd")).is_file()) && only_looks(&words[own..])
+            words.get(own).filter(|p| dir.join("node_modules/.bin").join(format!("{p}.cmd")).is_file())?;
+            kind_of(&words[own..])
         }
         "npm" => {
-            let Some(("run" | "run-script", rest)) = words.split_first().map(|(w, r)| (*w, r)) else { return false };
+            let mut rest = words;
+            match rest.first() {
+                Some(&("run" | "run-script")) => drop(rest.remove(0)),
+                Some(&("test" | "t")) => rest[0] = "test",
+                _ => return None,
+            }
             let end = rest.iter().position(|w| *w == "--").unwrap_or(rest.len());
             let (own, extra) = (&rest[..end], rest.get(end + 1..).unwrap_or_default());
             let named: Vec<_> = own.iter().filter(|w| !["-s", "--silent"].contains(w)).collect();
-            let ([name], Some(scripts)) = (named.as_slice(), scripts(dir)) else { return false };
+            let ([name], Some(scripts)) = (named.as_slice(), scripts(dir)) else { return None };
             let text = |name: &str| scripts.get(name).and_then(|s| s.as_str().map(String::from));
             // npm runs these around the script by itself.
-            text(&format!("pre{name}")).is_none() && text(&format!("post{name}")).is_none() && text(name).is_some_and(|t| script_only_looks(&t, extra))
+            if text(&format!("pre{name}")).is_some() || text(&format!("post{name}")).is_some() {
+                return None;
+            }
+            script_kind(&text(name)?, extra)
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// The same command for only one part of the tests.
+pub fn part(line: &str, i: usize, of: usize) -> String {
+    let npm = line.split_whitespace().next() == Some("npm") && !line.contains(" -- ");
+    format!("{line}{} --shard={i}/{of}", if npm { " --" } else { "" })
+}
+
+/// The same for a whole command line.
+pub fn kind_of_line(dir: &Path, line: &str) -> Option<Kind> {
+    let words: Vec<String> = line.split_whitespace().map(String::from).collect();
+    words.split_first().and_then(|(program, rest)| kind(dir, program, rest))
 }
 
 /// Commands of a project that are worth running when nobody waits, the quick ones
@@ -105,6 +155,12 @@ pub fn essence(output: &str) -> Vec<String> {
     lines
 }
 
+/// How many files and tests have passed, been skipped and so on. The rest of what
+/// tests say comes in another order each time.
+pub fn counts(output: &str) -> Vec<String> {
+    essence(output).into_iter().filter(|l| l.starts_with("Test Files ") || l.starts_with("Tests ")).collect()
+}
+
 /// Replaces the folder `there` by `here` in an output, however it is written.
 pub fn moved(output: &str, there: &str, here: &str) -> String {
     let there = there.trim_end_matches('\\');
@@ -130,10 +186,12 @@ mod tests {
     #[test]
     fn only_checks_are_recognized() {
         let d = tempfile::tempdir().unwrap();
-        let check = |program: &str, line: &str| is_check(d.path(), program, &line.split(' ').map(String::from).collect::<Vec<_>>());
+        let kind = |program: &str, line: &str| kind(d.path(), program, &line.split(' ').map(String::from).collect::<Vec<_>>());
+        let check = |program: &str, line: &str| kind(program, line) == Some(Kind::Looks);
         let scripts = r#"{ "scripts": {
             "typecheck": "tsc --noEmit", "lint": "eslint", "format:check": "prettier --check \"src/**/*.ts\"", "both": "tsc --noEmit -p . && eslint src",
-            "build": "next build", "test": "vitest run", "emit": "tsc", "watch": "tsc --noEmit --watch", "fix": "eslint --fix=true", "write": "prettier --write .",
+            "build": "next build", "test": "vitest run", "cover": "vitest run --coverage", "tests": "tsc --noEmit && vitest run", "one": "vitest run src/a.test.ts",
+            "live": "vitest",  "emit": "tsc", "watch": "tsc --noEmit --watch", "fix": "eslint --fix=true", "write": "prettier --write .",
             "piped": "eslint . | more", "after": "tsc --noEmit && node deploy.js", "wrapped": "cross-env A=1 tsc --noEmit", "env": "eslint %HOME%",
             "around": "eslint .", "prearound": "node generate.js", "nested": "npm run lint", "seq": "tsc --noEmit & del x" } }"#;
         fs::write(d.path().join("package.json"), format!("\u{feff}{scripts}")).unwrap();
@@ -147,6 +205,12 @@ mod tests {
             "run nested", "run seq", "run missing", "run", "test", "install", "ci", "run lint -- --fix", "run lint -w x", "run lint typecheck",
         ] {
             assert!(!check("npm", no), "{no}");
+        }
+        for yes in ["test", "t", "run test", "test --silent", "test -- --silent"] {
+            assert_eq!(kind("npm", yes), Some(Kind::Tests), "{yes}");
+        }
+        for no in ["run cover", "run tests", "run one", "run live", "test -- src/a.test.ts", "test -- -u", "test -- --shard=1/2", "test -- --bail=1"] {
+            assert_eq!(kind("npm", no), None, "{no}");
         }
         assert!(!check("npx", "tsc --noEmit"), "it would be downloaded");
         fs::create_dir_all(d.path().join("node_modules/.bin")).unwrap();
@@ -166,6 +230,15 @@ mod tests {
         assert_ne!(essence("2 problems"), essence("3 problems"));
         assert_ne!(essence("a.ts(3,5): error"), essence("a.ts(4,5): error"));
         assert!(essence("\n \r\n").is_empty());
+    }
+
+    #[test]
+    fn tests_are_compared_by_their_numbers() {
+        let out = |time: &str| format!("\u{1b}[2m Test Files \u{1b}[22m 1 failed | 41 passed (42)\n      Tests  1 failed | 380 passed (381)\n   Duration  {time}s\n");
+        assert_eq!(counts(&out("27.85")), ["Test Files 1 failed | 41 passed (42)", "Tests 1 failed | 380 passed (381)"]);
+        assert_eq!(counts(&out("1")), counts(&out("2")));
+        assert_eq!((part("npm test", 2, 3), part("npm run test -- --silent", 1, 2)), ("npm test -- --shard=2/3".into(), "npm run test -- --silent --shard=1/2".into()));
+        assert_eq!(part("npx vitest run", 1, 2), "npx vitest run --shard=1/2");
     }
 
     #[test]

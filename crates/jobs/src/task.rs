@@ -6,13 +6,14 @@ use crate::{
     project::{Files, Stamps},
     run::{busy, receive_back, remember, send_back, send_output, Screen, Sent},
     shift,
+    steps::Steps,
     worker::{Event, Running, Work},
     Wire,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -208,13 +209,27 @@ async fn run(home: &Home, base: &Path, task: &mut Task) -> Result<i32> {
         let work = if task.shift { Work::Shift { copies: home.work()?.join(COPIES) } } else { Work::Line(task.line.clone()) };
         return one(home, base, work).await;
     }
-    for (i, step) in task.steps.iter().enumerate() {
-        writeln!(log(base)?, "\n{}", heading(i, task.steps.len()))?;
-        let code = one(home, base, Work::Line(step.line.clone())).await?;
-        task.codes.push(code);
-        if code != 0 && step.needed {
-            break;
+    let work = async {
+        let mut log = log(base)?;
+        let mut steps = Steps::new(home, &base.join("files"), &task.steps);
+        // One that ends early waits for those before it, so that the output stays in order.
+        let mut early = BTreeMap::new();
+        while let Some((i, done)) = steps.next().await? {
+            early.insert(i, done);
+            while let Some(done) = early.remove(&task.codes.len()) {
+                writeln!(log, "\n{}", heading(task.codes.len(), task.steps.len()))?;
+                log.write_all(&done.output)?;
+                if !done.whole {
+                    log.write_all(b"\n[usync: too much output, the rest is left out]\n")?;
+                }
+                task.codes.push(done.code);
+            }
         }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        r = work => r?,
+        _ = sleep(MAX_TIME) => bail!("it ran for a whole day and was ended"),
     }
     Ok(task.codes.iter().copied().find(|c| *c != 0).unwrap_or(0))
 }

@@ -131,6 +131,13 @@ pub fn ram_total() -> u64 {
     *TOTAL
 }
 
+/// Memory in bytes that programs could still get now.
+pub fn ram_available() -> u64 {
+    let mut s = System::new();
+    s.refresh_memory();
+    s.available_memory()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

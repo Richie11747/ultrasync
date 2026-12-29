@@ -1,7 +1,8 @@
 //! `npm.exe` and `npx.exe` in the folder `bin` are this same program, and Claude
 //! Code finds them before the real ones. They run the real program and change
 //! nothing about it. Only when it is a check whose output nobody watches, the
-//! other PC may have the answer already, see `usync_app::ahead`.
+//! other PC may have the answer already or do a part of the tests, see
+//! `usync_app::ahead`.
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -18,10 +19,10 @@ use usync_core::{job::Group, Home};
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
 /// Longer than any check that someone waits for.
-const PATIENCE: Duration = Duration::from_secs(30 * 60);
+pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
 const MAX_OUTPUT: usize = 1 << 20;
 /// With this variable everything runs here.
-const OFF: &str = "USYNC_OFF";
+pub const OFF: &str = "USYNC_OFF";
 
 /// The program for which this one stands in.
 pub fn program() -> Option<&'static str> {
@@ -60,7 +61,7 @@ fn show(error: bool, piece: &[u8]) {
 }
 
 /// The check on this PC. Everything it starts ends with it.
-struct Local {
+pub struct Local {
     child: Child,
     _group: Group,
     pieces: Pieces,
@@ -70,8 +71,8 @@ struct Local {
 
 impl Local {
     /// With `live`, its output is shown at once.
-    fn start(real: &Path, words: &[OsString], live: bool) -> Result<Self> {
-        let mut child = Command::new(real).args(words).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("starting {}", real.display()))?;
+    pub fn start(mut command: Command, live: bool) -> Result<Self> {
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("starting {}", command.get_program().display()))?;
         let group = Group::new()?;
         // Fails only if it has already ended.
         let _ = group.add(child.as_raw_handle());
@@ -92,14 +93,14 @@ impl Local {
         Ok(Self { child, _group: group, pieces, readers, begin: Instant::now() })
     }
 
-    fn end(&mut self) -> Result<i32> {
+    pub fn end(&mut self) -> Result<i32> {
         let code = self.child.wait()?.code().unwrap_or(1);
         self.readers.drain(..).for_each(|r| drop(r.join()));
         Ok(code)
     }
 
     /// What it said, for a comparison. `None` if it is too much.
-    fn said(&self, code: i32) -> Option<Value> {
+    pub fn said(&self, code: i32) -> Option<Value> {
         let pieces = self.pieces.lock().unwrap();
         let output: Vec<u8> = pieces.iter().flat_map(|(_, p)| p.iter().copied()).collect();
         (output.len() <= MAX_OUTPUT).then(|| json!({ "code": code, "output": String::from_utf8_lossy(&output), "ms": self.begin.elapsed().as_millis() as u64 }))
@@ -119,7 +120,7 @@ pub fn run(program: &str) -> Result<i32> {
     let text: Option<Vec<String>> = words.iter().map(|w| w.to_str().map(String::from)).collect();
     // Someone who watches a terminal wants to see everything as it comes.
     let watched = std::io::stdout().is_terminal() || std::env::var_os(OFF).is_some();
-    let Some(text) = text.filter(|t| !watched && checks::is_check(&dir, program, t)) else { return plain(&real, &words) };
+    let Some(text) = text.filter(|t| !watched && checks::kind(&dir, program, t).is_some()) else { return plain(&real, &words) };
 
     // We are in the folder `bin` of the home.
     let home = std::env::current_exe()?.parent().and_then(|p| p.parent()).map(Into::into);
@@ -151,8 +152,30 @@ pub fn run(program: &str) -> Result<i32> {
         }
         eprintln!("usync: the other PC has not finished, running here");
     }
+    let command = |more: &[String]| {
+        let mut c = Command::new(&real);
+        c.args(&words).args(more);
+        c
+    };
+    if way == "split" {
+        // The words that npm passes on come after two dashes.
+        let half = |i| [if program == "npm" && !words.iter().any(|w| w == "--") { vec!["--".to_string()] } else { vec![] }, vec![format!("--shard={i}/2")]].concat();
+        let first = Local::start(command(&half(1)), true)?.end()?;
+        let there = ask("check_wait", json!({ "key": key, "line": checks::part(&line, 2, 2) }), PATIENCE);
+        let second = match there.filter(|said| said["code"] == 0) {
+            Some(said) => {
+                show(false, said["output"].as_str().unwrap_or_default().as_bytes());
+                eprintln!("usync: the second half of the tests ran on the other PC");
+                done(None, false);
+                0
+            }
+            // A failure there may only mean that it is slower.
+            None => Local::start(command(&half(2)), true)?.end()?,
+        };
+        return Ok(if first == 0 { second } else { first });
+    }
     let race = way == "both";
-    let mut local = Local::start(&real, &words, !race)?;
+    let mut local = Local::start(command(&[]), !race)?;
     if !race {
         let code = local.end()?;
         if let Some(said) = local.said(code) {
