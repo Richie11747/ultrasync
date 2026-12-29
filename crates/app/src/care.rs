@@ -116,7 +116,9 @@ impl Care {
 
     async fn one(&self, peer: &Peer, s: &Stats, wake: bool) -> Result<()> {
         let who = peer.fingerprint;
-        let paused = self.later.lock().unwrap().get(&who).is_some_and(|t| *t > Instant::now());
+        // After an update that worked, there is nothing to wait for.
+        let settled = !older(&s.app_version) && self.step(who).is_none_or(|s| s.error.is_none());
+        let paused = !settled && self.later.lock().unwrap().get(&who).is_some_and(|t| *t > Instant::now());
         if !self.hub.links.online(who) {
             self.ready.lock().unwrap().remove(&who);
             if wake && self.hub.home.config()?.wake {

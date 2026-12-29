@@ -113,12 +113,44 @@ typescript-eslint 8.78 does not take TypeScript 7 yet, so a project needs both f
 
 ## Two real PCs
 
-So far only this: a desktop with an i5-6400 (4 cores, 8 GB, still with version 0.6.0)
-took a file of 18 MB, and a signal over the cable woke it up within 10 s.
+On 2026-12-29 a desktop with an i5-6400 (4 cores, 8 GB, Windows 10) worked as a silent PC
+for a laptop with 12 threads (Windows 11), over a cable at
+100 Mbit/s. The project was hackathon, 359 files, 381 tests. Two runs each:
+
+| Work | Laptop | Desktop, called from the laptop |
+|---|---|---|
+| Typecheck | 22.2 and 8.4 s | 5.5 s |
+| Lint | 25.8 and 21.2 s | 12.2 s |
+| Tests | 26.8 and 23.4 s | 28.5 and 28.9 s |
+| All three, one after another | 66 and 78 s | 45 s |
+| Tests on the laptop, the other two on the desktop | | 34 and 32 s |
+
+- The packages took 242 s to install the first time, while Claude Code was still being
+  copied there. The laptop needed 119 s.
+- Sending the whole project took 1.7 s with 0.8.0, and the next command 0.4 to 0.6 s.
+- A command that makes 1360 files with 57 MB came back in 11 to 15 s, all files the same.
+- The desktop took a new version from the laptop by itself, within 10 s.
+- The big check ran 309 s with the packages and found real mistakes in unfinished work.
+- Commands could not open `C:\Users` there.
+
+It also showed what two copies on one PC had not:
+
+- The processor of a silent PC always seemed idle, because services may not read the
+  counters of Windows. The load now comes from `GetSystemTimes`.
+- Programs could not ask Windows for the full path of a file, which it refuses to a
+  process without the right to pass through closed folders. For Node there is
+  `scripts/real-paths.cjs`. **`next build` still fails on a silent PC**, because its part
+  written in Rust asks Windows directly. Giving the right back would open files of people
+  in folders that are only closed at the top.
+- After an update, Node and Git came only 5 minutes later.
+
+Earlier, with 0.6.0, a file of 18 MB arrived there, and a signal over the cable woke it up
+within 10 s.
 
 ## Still open
 
-- Everything else between two real PCs, including commands and a pulled cable.
+- `next build` on a silent PC, a pulled cable, a restart without logging in, and waking up
+  as a silent PC.
 - Restarting and shutting down the other PC, and the firewall prompt.
 - The shared clipboard after a locked PC is unlocked.
 

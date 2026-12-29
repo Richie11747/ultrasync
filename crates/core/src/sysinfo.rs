@@ -2,11 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::ptr::null_mut;
 use sysinfo::System;
 use windows_sys::Win32::{
+    Foundation::FILETIME,
     NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST,
         IP_ADAPTER_ADDRESSES_LH,
     },
-    System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+    System::{
+        Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+        Threading::GetSystemTimes,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -22,42 +26,61 @@ pub struct SystemInfo {
 impl SystemInfo {
     /// Takes about 200 ms, because load is measured over an interval.
     pub fn collect() -> Self {
-        let mut s = System::new();
-        s.refresh_memory();
-        s.refresh_cpu_all();
+        let mut m = Monitor::default();
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-        s.refresh_cpu_usage();
-        read(&s)
+        m.sample()
     }
 }
 
-fn read(s: &System) -> SystemInfo {
-    SystemInfo {
-        cpu: s.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
-        threads: s.cpus().len(),
-        ram_total: s.total_memory(),
-        ram_available: s.available_memory(),
-        cpu_load: s.global_cpu_usage(),
+/// How long all threads of the processor have been idle, and how long they have
+/// existed. The counters of performance, which sysinfo uses, are closed to the
+/// services of a silent PC and would say 0 %.
+fn times() -> (u64, u64) {
+    let number = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    // SAFETY: zeros are valid for these structures, which Windows fills.
+    unsafe {
+        let [mut idle, mut kernel, mut user]: [FILETIME; 3] = std::mem::zeroed();
+        GetSystemTimes(&mut idle, &mut kernel, &mut user);
+        // The kernel includes the idle time.
+        (number(idle), number(kernel) + number(user))
     }
 }
 
 /// Repeated measurements without waiting, for a live display.
-pub struct Monitor(System);
+pub struct Monitor {
+    system: System,
+    before: (u64, u64),
+    load: f32,
+}
 
 impl Default for Monitor {
     fn default() -> Self {
-        let mut s = System::new();
-        s.refresh_cpu_all();
-        Self(s)
+        let mut system = System::new();
+        // Its name and number of threads.
+        system.refresh_cpu_all();
+        Self { system, before: times(), load: 0.0 }
     }
 }
 
 impl Monitor {
     /// The load is an average since the last call.
     pub fn sample(&mut self) -> SystemInfo {
-        self.0.refresh_memory();
-        self.0.refresh_cpu_usage();
-        read(&self.0)
+        let s = &mut self.system;
+        s.refresh_memory();
+        let now = times();
+        let (idle, all) = (now.0.saturating_sub(self.before.0), now.1.saturating_sub(self.before.1));
+        // Windows counts in steps of about 16 ms.
+        if all > 0 {
+            self.load = (100.0 * (1.0 - idle as f32 / all as f32)).clamp(0.0, 100.0);
+            self.before = now;
+        }
+        SystemInfo {
+            cpu: s.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
+            threads: s.cpus().len(),
+            ram_total: s.total_memory(),
+            ram_available: s.available_memory(),
+            cpu_load: self.load,
+        }
     }
 }
 
@@ -106,4 +129,25 @@ pub fn ram_total() -> u64 {
         s.total_memory()
     });
     *TOTAL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_busy_processor_is_seen() {
+        let mut m = Monitor::default();
+        let n = m.sample().threads;
+        assert!(n > 0);
+        let end = Instant::now() + Duration::from_secs(1);
+        std::thread::scope(|s| {
+            for _ in 0..n {
+                s.spawn(|| while Instant::now() < end {});
+            }
+        });
+        let load = m.sample().cpu_load;
+        assert!(load > 60.0, "{load}");
+    }
 }

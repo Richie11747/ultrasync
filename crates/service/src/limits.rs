@@ -430,6 +430,17 @@ fn machine_text(key: &str, name: &str) -> Option<OsString> {
     (code == 0).then(|| OsString::from_wide(&buf[..len]))
 }
 
+/// Lets Node find out full paths by itself. Windows does not tell them to a
+/// process that may not pass through closed folders, see [`drop_privileges`].
+/// Programs that are not written for Node, such as Turbopack, still fail then.
+pub fn help_node(own: &Path) -> Result<()> {
+    let script = own.join("real-paths.cjs");
+    fs::write(&script, include_str!("../../../scripts/real-paths.cjs"))?;
+    // In quotes, a backslash would only mark the next character.
+    env::set_var("NODE_OPTIONS", format!("--require=\"{}\"", script.display().to_string().replace('\\', "/")));
+    Ok(())
+}
+
 /// Replaces all variables of this process. Commands may change those of their
 /// account, and with a wrong one we could next time start a wrong program.
 /// `own` is the folder that commands see as their home.

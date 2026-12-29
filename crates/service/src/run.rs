@@ -47,9 +47,11 @@ pub fn run(part: Part, place: Place) -> Result<()> {
         // What it starts may change files of its account, so nothing from there counts.
         Part::Worker => {
             log::to_file(&place.work()?.join("logs"), "worker")?;
+            let own = place.work()?.join("home");
             limits::drop_privileges(false)?;
             job::protect_us(false)?;
-            limits::clean_environment(&place.work()?.join("home"))?;
+            limits::clean_environment(&own)?;
+            limits::help_node(&own)?;
         }
         Part::Receiver => {
             log::to_file(&place.home()?.join("logs"), "receiver")?;

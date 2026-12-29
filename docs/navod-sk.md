@@ -77,6 +77,9 @@ Zobudí sa spolu s hlavným PC a po 10 minútach bez práce zaspí. Ak sa nezobu
 v jeho BIOS-e *Wake on LAN*. Príkazy na ňom nevidia súbory ľudí ani domácu sieť, iba
 kópiu projektu a internet. Prijaté súbory sú v `C:\ProgramData\UltraSync\files`.
 
+Testy, lint aj kontrola typov na ňom idú. `next build` zatiaľ nie, ten spúšťaj na
+hlavnom PC.
+
 Späť na bežný PC: otvor na ňom UltraSync → **Urobiť z neho bežný PC**. Prijaté súbory
 ostanú.
 
