@@ -144,7 +144,7 @@ async fn other_rights(place: &Place) -> anyhow::Error {
     loop {
         sleep(Duration::from_secs(3)).await;
         // A right that is no longer safe does not wait for the end of a command.
-        if lock::held(place) != pass && (pass || !worker::busy()) {
+        if lock::held(place) != pass && (pass || !worker::busy() && !apart::serving()) {
             return anyhow::anyhow!("starting again, because commands may {} pass through folders", if pass { "no longer" } else { "now" });
         }
     }
@@ -226,6 +226,7 @@ async fn manager_part(place: &Place) -> Result<()> {
     let versions = Versions::new(place.programs()?);
     versions.tidy();
     // Disks that were connected since the last start.
+    lock::before(place);
     limits::close_private(&place.account(Part::Worker));
     let all = place.clone();
     std::thread::spawn(move || lock::keep(&all));

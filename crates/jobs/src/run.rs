@@ -197,7 +197,17 @@ pub(crate) async fn serve(home: &Home, s: &mut dyn Wire, run: Run) -> Result<()>
         return frame::write(s, &Reply::Ok).await;
     }
     println!("running for a paired PC: {}", run.line);
-    let (code, steps) = if run.steps.is_empty() { (execute(home, s, run.line, &root).await?, vec![]) } else { execute_steps(home, s, &run.steps, &root).await? };
+    let (code, steps) = if run.steps.is_empty() {
+        (execute(home, s, run.line, &root).await?, vec![])
+    } else {
+        let ran = execute_steps(home, s, &run.steps, &root).await;
+        if ran.is_err() {
+            // What checks have left in the middle must not look like the work of the next.
+            blocking(move || remember(&base, &wanted, &stamps)).await?;
+            return ran.map(drop);
+        }
+        ran?
+    };
     println!("  ended with code {code}");
 
     send_back(s, &base, &wanted, stamps, &run.get, Reply::Exit { code, steps }, false).await

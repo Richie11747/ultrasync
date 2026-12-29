@@ -34,6 +34,8 @@ use usync_net::client::Way;
 const EVERY: Duration = Duration::from_secs(2);
 /// A project in which nobody asked for a check for this long is left alone.
 const ACTIVE: u64 = 2 * 3600 * 1000;
+/// What someone has asked for is kept for this long, even if nothing is done ahead.
+const LEFT: Duration = Duration::from_secs(600);
 /// So many times both PCs have to say the same.
 const PROOFS: u32 = 2;
 /// After so many differences the check stays here.
@@ -158,6 +160,13 @@ struct Attempt {
     result: watch::Receiver<Outcome>,
 }
 
+impl Attempt {
+    /// Whether it has a result, or somebody still works on one.
+    fn counts(&self) -> bool {
+        self.result.borrow().is_some() || self.result.has_changed().is_ok()
+    }
+}
+
 /// A command that the other PC should run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Want {
@@ -181,6 +190,11 @@ struct Project {
     /// Takes what is in the queue to the other PC, which can do only one thing at a
     /// time in a project, but in several steps.
     runner: Option<AbortHandle>,
+    /// Grows when a runner is ended. It may go on for a moment, and must not take what
+    /// belongs to the next one.
+    turn: u64,
+    /// When somebody has asked for something here.
+    touched: Option<Instant>,
     /// The list of packages that is being installed there. This takes minutes, so it
     /// goes on when files change, and nobody waits for it.
     installing: Option<String>,
@@ -205,6 +219,7 @@ impl Project {
         if let Some(r) = self.runner.take() {
             r.abort();
         }
+        self.turn += 1;
         self.installing = None;
     }
 }
@@ -273,9 +288,12 @@ impl Screen for Listener {
 struct Batch<'a> {
     ahead: &'a Ahead,
     dir: &'a Path,
+    turn: u64,
     waiting: Vec<Option<Waiting>>,
     /// Answers of those that may have changed files, until that is known.
     held: Vec<(Waiting, Said)>,
+    /// Those that have never changed any, so their answers went out at once.
+    given: Vec<Waiting>,
     changed: u32,
     codes: Vec<i32>,
 }
@@ -301,8 +319,11 @@ impl Screen for Batch<'_> {
                 None => _ = w.out.send(Some(Err("too much output, or none".into()))),
                 Some((place, output)) => {
                     let said = Said { code: e.code, output: checks::moved(output, place.trim(), &self.dir.to_string_lossy()), ms: e.ms };
-                    if w.want.kind == Kind::Other || self.ahead.change(self.dir, &w.want.line, |k| k.clean) {
+                    if w.want.kind == Kind::Other {
                         let _ = w.out.send(Some(Ok(said)));
+                    } else if self.ahead.change(self.dir, &w.want.line, |k| k.clean) {
+                        let _ = w.out.send(Some(Ok(said)));
+                        self.given.push(w);
                     } else {
                         self.held.push((w, said));
                     }
@@ -401,6 +422,11 @@ impl Ahead {
         f(self.projects.lock().unwrap().entry(dir.into()).or_default())
     }
 
+    /// The same for a runner, but only while it is not ended.
+    fn mine<T>(&self, dir: &Path, turn: u64, f: impl FnOnce(&mut Project) -> T) -> Option<T> {
+        self.projects.lock().unwrap().get_mut(dir).filter(|p| p.turn == turn).map(f)
+    }
+
     /// Someone asks for this check, so it is worth doing it ahead.
     fn used(&self, dir: &Path, line: &str, kind: Kind) -> Known {
         self.change(dir, line, |k| {
@@ -425,7 +451,12 @@ impl Ahead {
             return Ok(Answer { key, run, said });
         }
         // Then the other PC has no time for minutes.
-        let run = if self.with(dir, |p| p.installing.is_some()) { Where::Here } else { known.way(self.strained(&peer)) };
+        let run = match known.way(self.strained(&peer)) {
+            _ if self.with(dir, |p| p.installing.is_some()) => Where::Here,
+            // Whoever loses is ended at once, and tests may have something to tidy up.
+            Where::Both if known.kind == Kind::Tests => Where::Here,
+            way => way,
+        };
         self.want(&peer, dir, &key, vec![Want { line: line.into(), kind: known.kind }]);
         Ok(Answer { key, run, said: None })
     }
@@ -448,7 +479,10 @@ impl Ahead {
             Unit { line, kind, here: k.here, there: k.there, trusted: k.trusted(), said }
         };
         let units = lines.into_iter().map(unit).collect();
-        let installing = self.with(dir, |p| p.installing.is_some());
+        let installing = self.with(dir, |p| {
+            p.touched = Some(Instant::now());
+            p.installing.is_some()
+        });
         Ok(Plan { installing, key, helper: helper.map(|p| p.name), units })
     }
 
@@ -457,8 +491,9 @@ impl Ahead {
         let peer = self.helper().context("HELPER_OFF")?;
         self.with(dir, |p| {
             ensure!(p.key == key, "the files have changed");
+            p.touched = Some(Instant::now());
             // What runs there already goes on, if that is all.
-            if !wants.iter().all(|w| p.attempts.contains_key(&w.line)) {
+            if !wants.iter().all(|w| p.attempts.get(&w.line).is_some_and(Attempt::counts)) {
                 p.stop();
             }
             Ok(())
@@ -481,8 +516,8 @@ impl Ahead {
     /// The same for someone who takes it for the result.
     pub async fn answer(&self, dir: &Path, line: &str, key: &str) -> Result<Said> {
         let said = self.wait(dir, line, key).await?;
-        let tests = checks::kind_of_line(dir, line) == Some(Kind::Tests);
-        ensure!(said.code == 0 || !tests, "tests that fail there may only have run out of time");
+        let looks = checks::kind_of_line(dir, line) == Some(Kind::Looks);
+        ensure!(said.code == 0 || looks, "it failed there, which may only mean that the PC is slower or has no passwords");
         Ok(said)
     }
 
@@ -524,42 +559,40 @@ impl Ahead {
                 return;
             }
             for want in wants {
-                if !p.attempts.contains_key(&want.line) {
+                if !p.attempts.get(&want.line).is_some_and(Attempt::counts) {
                     let (out, result) = watch::channel(None);
                     p.attempts.insert(want.line.clone(), Attempt { result });
                     p.queue.push(Waiting { want, out });
                 }
             }
             if p.runner.is_none() && !p.queue.is_empty() {
-                let (me, peer, dir) = (self.clone(), peer.clone(), dir.to_path_buf());
-                p.runner = Some(tokio::spawn(async move { me.work(&peer, &dir).await }).abort_handle());
+                let (me, peer, dir, turn) = (self.clone(), peer.clone(), dir.to_path_buf(), p.turn);
+                p.runner = Some(tokio::spawn(async move { me.work(&peer, &dir, turn).await }).abort_handle());
             }
         });
     }
 
     /// Empties the queue of a project.
-    async fn work(&self, peer: &Peer, dir: &Path) {
+    async fn work(&self, peer: &Peer, dir: &Path, turn: u64) {
         loop {
-            let (look, waiting) = self.with(dir, |p| {
+            let next = self.mine(dir, turn, |p| {
                 // What is quick goes first, and the rest in its order.
                 p.queue.sort_by_key(|w| w.want.kind);
                 let n = if p.alone { p.queue.len().min(1) } else { p.queue.len() };
                 if n == 0 {
-                    p.runner = None;
+                    (p.runner, p.alone) = (None, false);
                 }
                 (p.look.clone(), p.queue.drain(..n).collect::<Vec<_>>())
             });
-            if waiting.is_empty() {
-                return;
-            }
-            self.batch(peer, dir, &look, waiting).await;
+            let Some((look, waiting)) = next.filter(|(_, w)| !w.is_empty()) else { return };
+            self.batch(peer, dir, turn, &look, waiting).await;
         }
     }
 
-    async fn batch(&self, peer: &Peer, dir: &Path, look: &Look, waiting: Vec<Waiting>) {
+    async fn batch(&self, peer: &Peer, dir: &Path, turn: u64, look: &Look, waiting: Vec<Waiting>) {
         // It may change files, and then nobody can tell whether others did too.
         let other = waiting.iter().any(|w| w.want.kind == Kind::Other);
-        let mut b = Batch { ahead: self, dir, waiting: waiting.into_iter().map(Some).collect(), held: vec![], changed: 0, codes: vec![] };
+        let mut b = Batch { ahead: self, dir, turn, given: vec![], waiting: waiting.into_iter().map(Some).collect(), held: vec![], changed: 0, codes: vec![] };
         let r = self.there(peer, look, &mut b).await;
         if let Err(e) = &r {
             println!("check ahead: {e:#}");
@@ -574,12 +607,21 @@ impl Ahead {
                 self.change(dir, &w.want.line, |k| k.clean |= b.changed == 0);
                 let _ = w.out.send(Some(Ok(said)));
             }
-        } else if b.held.len() > 1 && b.changed > 0 {
-            // One after another, to see which one it was.
-            self.with(dir, |p| {
+        } else if b.held.len() + b.given.len() > 1 && b.changed > 0 {
+            // One after another, to see which one it was. Even one that has never changed
+            // anything may do so now, and what it has said no longer counts.
+            let all: Vec<_> = b.held.into_iter().map(|(w, _)| w).chain(b.given).collect();
+            for w in &all {
+                self.change(dir, &w.want.line, |k| k.clean = false);
+                let _ = w.out.send(None);
+            }
+            self.mine(dir, turn, |p| {
                 p.alone = true;
-                p.queue.extend(b.held.into_iter().map(|(w, _)| w));
+                p.queue.extend(all);
             });
+        } else if let (Some(w), true) = (b.given.first(), b.changed > 0) {
+            self.change(dir, &w.want.line, |k| (k.clean, k.different) = (false, DOUBTS));
+            let _ = w.out.send(Some(Err("it changes files".into())));
         } else {
             for (w, _) in b.held {
                 // Whoever changes files does more than look, and nobody would get them.
@@ -598,7 +640,8 @@ impl Ahead {
         ensure!(!broken(), "its packages cannot be installed there");
         let mut steps = vec![Step { line: format!("if not exist {mark} exit {NO_PACKAGES}"), needed: true, together: false }];
         steps.extend(b.waiting.iter().flatten().map(|w| Step {
-            line: format!("cd & {}", w.want.line),
+            // Tests then do not wait for someone to press a key, and write no snapshots.
+            line: format!("{}cd & {}", if w.want.kind == Kind::Looks { "" } else { "set CI=true&& " }, w.want.line),
             needed: false,
             together: w.want.kind == Kind::Looks,
         }));
@@ -608,18 +651,19 @@ impl Ahead {
         if b.codes.first() == Some(&NO_PACKAGES) {
             println!("installing packages of {} on {}", b.dir.display(), peer.name);
             let mut said = Listener::default();
-            self.with(b.dir, |p| p.installing = Some(mark.clone()));
+            self.mine(b.dir, b.turn, |p| p.installing = Some(mark.clone()));
+            // This takes minutes, so whoever waits does it alone.
+            b.waiting.drain(..).flatten().for_each(|w| _ = w.out.send(Some(Err("the packages of this project are just being installed there".into()))));
             let ended = self.patiently(peer, &look.sent(b.dir, &packages::install(look, &mark), secrets), &mut said).await;
-            self.with(b.dir, |p| p.installing = None);
+            self.mine(b.dir, b.turn, |p| p.installing = None);
             let failed = ended?;
             if failed != 0 {
                 self.with(b.dir, |p| p.broken = Some(mark));
                 anyhow::bail!("installing packages ended with {failed}: {}", String::from_utf8_lossy(&said.output).trim());
             }
-            // Whoever wanted these has gone, and others may wait with newer files.
-            ensure!(self.with(b.dir, |p| p.look.key() == look.key()), "the files have changed");
+            // From now on they can be done ahead.
+            self.mine(b.dir, b.turn, |p| p.attempts.retain(|_, a| !matches!(*a.result.borrow(), Some(Err(_)))));
             (b.codes, b.changed) = (vec![], 0);
-            self.patiently(peer, &checks, b).await?;
         }
         Ok(())
     }
@@ -646,7 +690,7 @@ impl Ahead {
             let now = clock::now_ms();
             // The last one that was asked for goes first.
             let known: Vec<Known> = self.views().into_iter().filter(|k| k.used + ACTIVE > now && k.different < DOUBTS).collect();
-            self.projects.lock().unwrap().retain(|dir, _| known.iter().any(|k| k.dir == *dir));
+            self.projects.lock().unwrap().retain(|dir, p| p.runner.is_some() || p.touched.is_some_and(|t| t.elapsed() < LEFT) || known.iter().any(|k| k.dir == *dir));
             let Some(peer) = self.helper() else { continue };
             let mut dirs: Vec<PathBuf> = vec![];
             for k in &known {

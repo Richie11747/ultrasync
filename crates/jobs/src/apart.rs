@@ -4,7 +4,10 @@
 use crate::{task, worker, Wire};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 use tokio::{
     io::{copy, split, AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::NamedPipeServer,
@@ -77,6 +80,21 @@ pub async fn forward(name: &str, s: &mut dyn Wire, kind: OpenKind) -> Result<()>
     Ok(())
 }
 
+static SERVING: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a paired PC sends a project here or takes back a result now.
+pub fn serving() -> bool {
+    SERVING.load(Ordering::SeqCst) > 0
+}
+
+struct Serving;
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        SERVING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The process behind the pipe. `from` is the account of the one in front of it.
 pub async fn serve(home: Home, name: &str, from: Option<&str>) -> Result<()> {
     let mut listener = Listener::new(name, from)?;
@@ -100,6 +118,8 @@ async fn answer(home: &Home, s: &mut NamedPipeServer, from: Option<&str>) -> Res
             let _ = s.read_u8().await;
         }
         Ask::Serve(kind) => {
+            SERVING.fetch_add(1, Ordering::SeqCst);
+            let _one = Serving;
             if let Err(e) = crate::serve(home, s, kind).await {
                 let _ = frame::write(s, &Reply::Error(format!("{e:#}"))).await;
                 return Err(e);

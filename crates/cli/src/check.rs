@@ -49,11 +49,15 @@ struct End {
     place: String,
 }
 
-fn run_here(dir: &Path, unit: usize, line: &str) -> Result<(End, Option<Value>)> {
+fn run_here(dir: &Path, unit: usize, u: &Unit) -> Result<(End, Option<Value>)> {
     let begin = Instant::now();
     let mut c = usync_core::job::command("cmd.exe");
     // Our stand-in for npm must not ask the other PC once more.
-    c.args(["/d", "/s", "/c"]).raw_arg(format!("\"{line}\"")).current_dir(dir).env(OFF, "1").stdin(std::process::Stdio::null());
+    c.args(["/d", "/s", "/c"]).raw_arg(format!("\"{}\"", u.line)).current_dir(dir).env(OFF, "1").stdin(std::process::Stdio::null());
+    if u.kind != Kind::Looks {
+        // Tests then do not wait for someone to press a key.
+        c.env("CI", "true");
+    }
     let mut local = Local::start(c, false)?;
     let code = local.end()?;
     let said = local.said(code);
@@ -107,7 +111,9 @@ pub fn run(home: &Home, dir: &Path) -> Result<bool> {
             done(u, None, true);
         }
     }
-    let queue: Mutex<VecDeque<usize>> = Mutex::new(share.here.iter().copied().collect());
+    // A build replaces files that others look at, so it runs here after them.
+    let (later, first): (Vec<usize>, Vec<usize>) = share.here.iter().partition(|i| units[**i].kind == Kind::Other);
+    let (queue, later) = (Mutex::new(VecDeque::from(first)), Mutex::new(later));
     // Most checks use one or two threads, but the tests all of them.
     let workers = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 3);
     let work = || -> Result<()> {
@@ -115,8 +121,8 @@ pub fn run(home: &Home, dir: &Path) -> Result<bool> {
             let one = queue.lock().unwrap().pop_front();
             let Some(i) = one else { return Ok(()) };
             let unit = &units[i];
-            let (e, said) = run_here(dir, i, &unit.line)?;
-            if !name.is_empty() && unit.kind != Kind::Other {
+            let (e, said) = run_here(dir, i, unit)?;
+            if !name.is_empty() {
                 done(unit, said, false);
             }
             end(e);
@@ -140,7 +146,11 @@ pub fn run(home: &Home, dir: &Path) -> Result<bool> {
             }
             Err(e) => eprintln!("usync: {name} has no answer to {line}, running it here: {e:#}"),
         }
-        end(run_here(dir, i, line)?.0);
+        if u.kind == Kind::Other {
+            later.lock().unwrap().push(i);
+        } else {
+            end(run_here(dir, i, u)?.0);
+        }
         Ok(())
     };
     std::thread::scope(|s| {
@@ -148,6 +158,9 @@ pub fn run(home: &Home, dir: &Path) -> Result<bool> {
         all.extend(share.there.iter().map(|i| s.spawn(move || wait(*i))));
         all.into_iter().try_for_each(|t| t.join().expect("a thread has failed"))
     })?;
+    for i in later.into_inner().unwrap() {
+        end(run_here(dir, i, &units[i])?.0);
+    }
 
     let mut ends = ends.into_inner().unwrap();
     ends.sort_by_key(|e| e.unit);

@@ -47,12 +47,14 @@ fn all_tests(words: &[&str]) -> bool {
     matches!(words, ["vitest", "run", rest @ ..] if rest.iter().all(|w| ["--silent", "--no-color"].contains(w)))
 }
 
+const SIGNS: [char; 10] = ['|', '<', '>', '^', '%', '&', ';', '$', '`', '\n'];
+
 /// What the text of a script does, if it is only one of these.
 fn script_kind(text: &str, extra: &[&str]) -> Option<Kind> {
     let parts: Vec<&str> = text.split(" && ").collect();
     let mut kinds = parts.iter().enumerate().map(|(i, part)| {
         // Anything else that a shell would understand.
-        if part.contains(['|', '<', '>', '^', '%', '&', ';', '$', '`', '\n']) {
+        if part.contains(SIGNS) {
             return None;
         }
         let words = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']));
@@ -121,6 +123,10 @@ pub fn usual(program: &str, mut words: Vec<String>) -> Vec<String> {
 
 /// The same for a whole command line.
 pub fn kind_of_line(dir: &Path, line: &str) -> Option<Kind> {
+    // More than one command, or anything else that a shell would understand.
+    if line.contains(SIGNS) {
+        return None;
+    }
     let words: Vec<String> = line.split_whitespace().map(String::from).collect();
     words.split_first().and_then(|(program, rest)| kind(dir, program, rest))
 }
@@ -219,6 +225,8 @@ mod tests {
         for no in ["run cover", "run tests", "run one", "run live", "test -- src/a.test.ts", "test -- -u", "test -- --shard=1/2", "test -- --bail=1"] {
             assert_eq!(kind("npm", no), None, "{no}");
         }
+        assert_eq!(kind_of_line(d.path(), "npm run test"), Some(Kind::Tests));
+        assert_eq!(kind_of_line(d.path(), "npm run test && npm run build"), None);
         assert!(!check("npx", "tsc --noEmit"), "it would be downloaded");
         fs::create_dir_all(d.path().join("node_modules/.bin")).unwrap();
         fs::write(d.path().join("node_modules/.bin/tsc.cmd"), "").unwrap();

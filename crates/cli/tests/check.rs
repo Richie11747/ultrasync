@@ -35,7 +35,7 @@ fn project(dir: &Path) {
     }
     let about = json!({
         "name": "p", "version": "1.0.0",
-        "scripts": { "typecheck": "tsc --noEmit", "lint": "eslint", "test": "vitest run", "build": "node -e \"process.exit(5)\"", "postinstall": "node slow-install.js" },
+        "scripts": { "typecheck": "tsc --noEmit", "lint": "eslint", "test": "vitest run", "build": "node build.js", "postinstall": "node slow-install.js" },
         "devDependencies": { "tsc": "file:tools/tsc", "eslint": "file:tools/eslint", "vitest": "file:tools/vitest" },
     });
     fs::write(dir.join("package.json"), about.to_string()).unwrap();
@@ -43,6 +43,8 @@ fn project(dir: &Path) {
     let list = dir.with_file_name("installed.txt");
     let slow = format!("require('fs').appendFileSync({}, 'x'); setTimeout(() => {{}}, process.cwd().includes('workspaces') ? 9000 : 0)", json!(list));
     fs::write(dir.join("slow-install.js"), slow).unwrap();
+    // Fails on the other PC if `slow-there` exists.
+    fs::write(dir.join("build.js"), "setTimeout(() => process.exit(process.cwd().includes('workspaces') && require('fs').existsSync('slow-there') ? 5 : 0), 6000)").unwrap();
     let out = Command::new("cmd.exe").args(["/d", "/c", "npm install --offline --no-audit --no-fund"]).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
 }
@@ -156,13 +158,25 @@ fn checks_run_on_both_pcs() {
     assert!(code == Some(0) && said.contains("exactly these files ahead"), "{said}");
     assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
 
-    // One that changes files is found among the others, and stays here from then on.
+    // One that suddenly changes files is found among the others, which stay trusted.
     fs::write(p.join("writes"), "").unwrap();
-    laptop.ask(json!({ "do": "checks_forget" })).unwrap();
     let out = check();
     assert!(out.status.success(), "{}", text(&out));
     until("the one that writes", || known(&laptop, "npm run lint")["different"] == 3);
-    until("the others", || known(&laptop, "npm run typecheck")["same"] == 1 && known(&laptop, "npm run test")["same"] == 1);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(["npm run typecheck", "npm run test"].iter().all(|l| known(&laptop, l)["different"].as_u64() < Some(3)));
+    fs::remove_file(p.join("writes")).unwrap();
+
+    // A build that takes longer than the looks at the project, and nothing else.
+    laptop.ask(json!({ "do": "checks_forget" })).unwrap();
+    laptop.ask(json!({ "do": "review_add", "dir": p })).unwrap();
+    laptop.ask(json!({ "do": "review_set", "dir": p, "auto": false, "backup": false, "steps": [{ "line": "npm run build", "on": true }] })).unwrap();
+    let out = check();
+    assert!(out.status.success() && text(&out).contains("npm run build (desktop"), "{}", text(&out));
+    fs::write(p.join("slow-there"), "").unwrap();
+    let out = check();
+    assert!(out.status.success() && text(&out).contains("npm run build (here"), "{}", text(&out));
+    laptop.ask(json!({ "do": "review_remove", "dir": p })).unwrap();
 
     // Without the other PC everything runs here.
     desktop.kill();

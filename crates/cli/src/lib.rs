@@ -3,9 +3,9 @@
 mod check;
 mod stand_in;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -99,6 +99,14 @@ enum Command {
     Send {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+    },
+    /// Let Claude Code on this PC use checks of the other one, or stop it.
+    ///
+    /// Adds one entry to the settings of Claude Code and one skill, and takes both
+    /// back. New sessions use it.
+    Claude {
+        #[arg(value_parser = ["on", "off"])]
+        to: String,
     },
     /// Show the other PC and its free memory.
     Status,
@@ -215,6 +223,12 @@ pub fn main(window: bool) -> Result<()> {
                 "sleep" => println!("{name} goes to sleep."),
                 _ => println!("{name} begins in 30 seconds."),
             }
+            Ok(())
+        }
+        Command::Claude { to } => {
+            usync_app::ensure_running(&home)?;
+            usync_app::ask_running(&home, &json!({ "do": "set_claude", "on": to == "on" }), std::time::Duration::from_secs(60)).context("UltraSync does not answer")??;
+            println!("{}", if to == "on" { "New sessions of Claude Code use the other PC for checks." } else { "Claude Code is as it was before." });
             Ok(())
         }
         Command::Tasks => {
