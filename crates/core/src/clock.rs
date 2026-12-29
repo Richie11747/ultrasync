@@ -44,7 +44,11 @@ mod tests {
 
     #[test]
     fn both_ways_to_get_the_time_agree() {
-        let (a, b, c) = (local(), local_of(SystemTime::now()), local());
-        assert!(a <= b && b <= c, "{a} {b} {c}");
+        // One of them is up to 16 ms behind, so at the end of a second they differ.
+        let agree = || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            local() == local_of(SystemTime::now())
+        };
+        assert!((0..5).any(|_| agree()), "{} {}", local(), local_of(SystemTime::now()));
     }
 }
