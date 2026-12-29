@@ -125,7 +125,7 @@ pub fn run(program: &str) -> Result<i32> {
     // We are in the folder `bin` of the home.
     let home = std::env::current_exe()?.parent().and_then(|p| p.parent()).map(Into::into);
     let home = Home::open(home)?;
-    let line = crate::command_line(&[vec![program.to_string()], text].concat());
+    let line = crate::command_line(&[vec![program.to_string()], checks::usual(program, text)].concat());
     let ask = |what: &str, more: Value, patience| {
         let mut request = json!({ "do": what, "dir": dir, "line": line });
         request.as_object_mut()?.extend(more.as_object().cloned()?);

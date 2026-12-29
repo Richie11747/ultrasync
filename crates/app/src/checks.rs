@@ -106,6 +106,19 @@ pub fn kind(dir: &Path, program: &str, words: &[String]) -> Option<Kind> {
     }
 }
 
+/// The words that mean the same in the way that most people write them, so that
+/// `npm test` and `npm run test` are one check.
+pub fn usual(program: &str, mut words: Vec<String>) -> Vec<String> {
+    if program == "npm" {
+        match words.first().map(String::as_str) {
+            Some("test" | "t") => drop(words.splice(..1, ["run".into(), "test".into()])),
+            Some("run-script") => words[0] = "run".into(),
+            _ => {}
+        }
+    }
+    words
+}
+
 /// The same command for only one part of the tests.
 pub fn part(line: &str, i: usize, of: usize) -> String {
     let npm = line.split_whitespace().next() == Some("npm") && !line.contains(" -- ");
@@ -238,6 +251,8 @@ mod tests {
         assert_eq!(counts(&out("27.85")), ["Test Files 1 failed | 41 passed (42)", "Tests 1 failed | 380 passed (381)"]);
         assert_eq!(counts(&out("1")), counts(&out("2")));
         assert_eq!((part("npm test", 2, 3), part("npm run test -- --silent", 1, 2)), ("npm test -- --shard=2/3".into(), "npm run test -- --silent --shard=1/2".into()));
+        let usual = |line: &str| usual("npm", line.split(' ').map(String::from).collect()).join(" ");
+        assert_eq!((usual("test"), usual("t -- --silent"), usual("run-script lint"), usual("run lint")), ("run test".into(), "run test -- --silent".into(), "run lint".into(), "run lint".into()));
         assert_eq!(part("npx vitest run", 1, 2), "npx vitest run --shard=1/2");
     }
 

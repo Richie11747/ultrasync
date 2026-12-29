@@ -137,7 +137,7 @@ fn checks_run_on_both_pcs() {
     let (code, said) = npm(&["run", "test"]);
     assert!(code == Some(0) && said.contains("vitest --shard=1/2 is fine, here") && said.contains("vitest --shard=2/2 is fine, there"), "{said}");
     fs::write(p.join("slow-there"), "").unwrap();
-    let (code, said) = npm(&["run", "test"]);
+    let (code, said) = npm(&["test"]);
     assert!(code == Some(0) && said.contains("vitest --shard=2/2 is fine, here"), "{said}");
     fs::write(p.join("broken-vitest"), "").unwrap();
     let (code, said) = npm(&["run", "test"]);
