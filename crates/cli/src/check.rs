@@ -103,9 +103,13 @@ pub fn run(home: &Home, dir: &Path) -> Result<bool> {
     let plan = plan.unwrap_or_else(|e| {
         eprintln!("usync: only this PC, {e:#}");
         let unit = |line: String| Some(Unit { kind: checks::kind_of_line(dir, &line)?, line, here: 0, there: 0, trusted: false, said: None });
-        Plan { key: String::new(), helper: None, units: checks::offered(dir).into_iter().filter_map(unit).collect() }
+        Plan { key: String::new(), helper: None, installing: false, units: checks::offered(dir).into_iter().filter_map(unit).collect() }
     });
-    let Plan { key, helper, units } = plan;
+    let Plan { key, helper, installing, units } = plan;
+    if let Some(name) = helper.as_ref().filter(|_| installing) {
+        eprintln!("usync: {name} is still installing the packages of this project, so everything runs here");
+    }
+    let helper = helper.filter(|_| !installing);
     ensure!(!units.is_empty(), "there are no checks in the package.json of this folder that UltraSync knows");
     let mut share = share(&units, helper.is_some());
     let name = helper.unwrap_or_default();

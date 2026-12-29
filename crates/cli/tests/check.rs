@@ -35,10 +35,14 @@ fn project(dir: &Path) {
     }
     let about = json!({
         "name": "p", "version": "1.0.0",
-        "scripts": { "typecheck": "tsc --noEmit", "lint": "eslint", "test": "vitest run", "build": "node -e \"process.exit(5)\"" },
+        "scripts": { "typecheck": "tsc --noEmit", "lint": "eslint", "test": "vitest run", "build": "node -e \"process.exit(5)\"", "postinstall": "node slow-install.js" },
         "devDependencies": { "tsc": "file:tools/tsc", "eslint": "file:tools/eslint", "vitest": "file:tools/vitest" },
     });
     fs::write(dir.join("package.json"), about.to_string()).unwrap();
+    // Counts the installations, and takes longer than people leave their files alone.
+    let list = dir.with_file_name("installed.txt");
+    let slow = format!("require('fs').appendFileSync({}, 'x'); setTimeout(() => {{}}, process.cwd().includes('workspaces') ? 9000 : 0)", json!(list));
+    fs::write(dir.join("slow-install.js"), slow).unwrap();
     let out = Command::new("cmd.exe").args(["/d", "/c", "npm install --offline --no-audit --no-fund"]).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
 }
@@ -72,6 +76,20 @@ fn checks_run_on_both_pcs() {
     laptop.until("the link", |s| s["peers"][0]["online"] == true && s["peers"][0]["stats"]["helper"] == true);
 
     let check = || Command::new(env!("CARGO_BIN_EXE_usync")).arg("--home").arg(laptop.home.path()).arg("check").current_dir(&p).output().unwrap();
+    // Packages are installed there once, although files change all the time.
+    assert!(check().status.success());
+    let installed = || fs::read_to_string(dir.join("installed.txt")).unwrap().len();
+    until("the installation", || installed() == 2);
+    for i in 0..10 {
+        fs::write(p.join("a.ts"), format!("while it installs {i}")).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let out = text(&check());
+    assert!(out.contains("still installing") || out.contains("All 3"), "{out}");
+    until("the first comparison", || known(&laptop, "npm run typecheck")["there"].as_u64() > Some(0) || !text(&check()).contains("All 3"));
+    assert_eq!(installed(), 2);
+    laptop.ask(json!({ "do": "checks_forget" })).unwrap();
+
     // Until both PCs have said the same twice, everything runs here too.
     for round in 1..=2u32 {
         let out = check();

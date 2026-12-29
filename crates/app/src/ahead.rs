@@ -190,6 +190,9 @@ struct Project {
     runner: Option<AbortHandle>,
     /// Since when all tests run there.
     testing: Option<Instant>,
+    /// The list of packages that is being installed there. This takes minutes, so it
+    /// goes on when files change, and nobody waits for it.
+    installing: Option<String>,
     /// Lists of packages that could not be installed there.
     broken: Option<String>,
     /// One of the commands changes files, and it is not known yet which one.
@@ -197,20 +200,28 @@ struct Project {
 }
 
 impl Project {
-    /// Ends what runs there. The other PC does that as soon as we leave.
+    /// Ends what runs there, except an installation that is still needed. The other PC
+    /// does that as soon as we leave.
     fn stop(&mut self) {
-        if let Some(r) = self.runner.take() {
-            r.abort();
+        if self.installing.is_none() || self.installing != packages::mark(&self.look) {
+            self.end();
         }
         self.queue.clear();
         self.testing = None;
         self.attempts.retain(|_, a| a.result.borrow().is_some());
     }
+
+    fn end(&mut self) {
+        if let Some(r) = self.runner.take() {
+            r.abort();
+        }
+        self.installing = None;
+    }
 }
 
 impl Drop for Project {
     fn drop(&mut self) {
-        self.stop();
+        self.end();
     }
 }
 
@@ -220,6 +231,8 @@ pub struct Plan {
     pub key: String,
     /// Name of the PC that can help now.
     pub helper: Option<String>,
+    /// It is still installing the packages of this project.
+    pub installing: bool,
     pub units: Vec<Unit>,
 }
 
@@ -388,12 +401,12 @@ impl Ahead {
         let mut projects = self.projects.lock().unwrap();
         let p = projects.entry(dir.into()).or_default();
         p.calm = p.key == key;
+        (p.look, p.key) = (now, key.clone());
         if !p.calm {
             // Nobody wants to know any more what they were like before.
             p.stop();
             p.attempts.clear();
         }
-        (p.look, p.key) = (now, key.clone());
         Ok(key)
     }
 
@@ -429,7 +442,8 @@ impl Ahead {
             let run = if said.is_none() { Where::Here } else { Where::There };
             return Ok(Answer { key, run, said });
         }
-        let run = known.way(self.strained(&peer));
+        // Then the other PC has no time for minutes.
+        let run = if self.with(dir, |p| p.installing.is_some()) { Where::Here } else { known.way(self.strained(&peer)) };
         if run == Where::Both && known.kind == Kind::Tests && known.here >= PARTS && self.with(dir, |p| better_in_parts(p.testing, &known)) {
             self.with(dir, Project::stop);
             self.want(&peer, dir, &key, vec![Want { line: checks::part(line, 2, 2), whole: line.into(), kind: known.kind }]);
@@ -457,7 +471,8 @@ impl Ahead {
             Unit { line, kind, here: k.here, there: k.there, trusted: k.trusted(), said }
         };
         let units = lines.into_iter().map(unit).collect();
-        Ok(Plan { key, helper: helper.map(|p| p.name), units })
+        let installing = self.with(dir, |p| p.installing.is_some());
+        Ok(Plan { installing, key, helper: helper.map(|p| p.name), units })
     }
 
     /// Lets the other PC run these at once, before anything it does ahead.
@@ -465,7 +480,10 @@ impl Ahead {
         let peer = self.helper().context("HELPER_OFF")?;
         self.with(dir, |p| {
             ensure!(p.key == key, "the files have changed");
-            p.stop();
+            // What runs there already goes on, if that is all.
+            if !wants.iter().all(|w| p.attempts.contains_key(&w.line)) {
+                p.stop();
+            }
             Ok(())
         })?;
         self.want(&peer, dir, key, wants);
@@ -528,16 +546,16 @@ impl Ahead {
                 }
             }
             if p.runner.is_none() && !p.queue.is_empty() {
-                let (me, peer, dir, look) = (self.clone(), peer.clone(), dir.to_path_buf(), p.look.clone());
-                p.runner = Some(tokio::spawn(async move { me.work(&peer, &dir, &look).await }).abort_handle());
+                let (me, peer, dir) = (self.clone(), peer.clone(), dir.to_path_buf());
+                p.runner = Some(tokio::spawn(async move { me.work(&peer, &dir).await }).abort_handle());
             }
         });
     }
 
     /// Empties the queue of a project.
-    async fn work(&self, peer: &Peer, dir: &Path, look: &Look) {
+    async fn work(&self, peer: &Peer, dir: &Path) {
         loop {
-            let waiting = self.with(dir, |p| {
+            let (look, waiting) = self.with(dir, |p| {
                 p.testing = None;
                 // What is quick goes first, and the rest in its order.
                 p.queue.sort_by_key(|w| w.want.kind);
@@ -545,12 +563,12 @@ impl Ahead {
                 if n == 0 {
                     p.runner = None;
                 }
-                p.queue.drain(..n).collect::<Vec<_>>()
+                (p.look.clone(), p.queue.drain(..n).collect::<Vec<_>>())
             });
             if waiting.is_empty() {
                 return;
             }
-            self.batch(peer, dir, look, waiting).await;
+            self.batch(peer, dir, &look, waiting).await;
         }
     }
 
@@ -608,11 +626,16 @@ impl Ahead {
         if b.codes.first() == Some(&NO_PACKAGES) {
             println!("installing packages of {} on {}", b.dir.display(), peer.name);
             let mut said = Listener::default();
-            let failed = self.patiently(peer, &look.sent(b.dir, &packages::install(look, &mark), secrets), &mut said).await?;
+            self.with(b.dir, |p| p.installing = Some(mark.clone()));
+            let ended = self.patiently(peer, &look.sent(b.dir, &packages::install(look, &mark), secrets), &mut said).await;
+            self.with(b.dir, |p| p.installing = None);
+            let failed = ended?;
             if failed != 0 {
                 self.with(b.dir, |p| p.broken = Some(mark));
                 anyhow::bail!("installing packages ended with {failed}: {}", String::from_utf8_lossy(&said.output).trim());
             }
+            // Whoever wanted these has gone, and others may wait with newer files.
+            ensure!(self.with(b.dir, |p| p.look.key() == look.key()), "the files have changed");
             (b.codes, b.changed) = (vec![], 0);
             self.patiently(peer, &checks, b).await?;
         }
