@@ -15,8 +15,8 @@ pub const STAND_INS: [&str; 2] = ["npm", "npx"];
 /// Marks a folder with stand-ins, so that none of them takes another for real.
 pub const STAND_INS_NOTE: &str = "stand-ins.txt";
 const NOTE: &str = "UltraSync put these programs here for Claude Code. npm.exe and npx.exe start the real
-npm and npx. Only a check such as \"tsc --noEmit\" may come from your other PC, which
-has done it ahead. Turn it off in UltraSync, and this folder goes away.
+npm and npx. Only a check such as \"tsc --noEmit\" or tests may come from your other PC,
+which has done it ahead or does a part of it. Turn it off in UltraSync, and this folder goes away.
 ";
 /// Our entry in the settings is recognized by this comment.
 const MARK: &str = "# UltraSync";
@@ -73,6 +73,10 @@ fn put_stand_ins(home: &Home) -> Result<()> {
     Ok(())
 }
 
+/// Claude Code reads this at the start of a session in a project with npm. Its
+/// PowerShell does not take over a changed PATH.
+const TELL: &str = "UltraSync: a second PC helps with the checks of this project. Run npm and npx checks in the Bash tool, not in PowerShell, and run usync check there before you say that a change is finished.";
+
 /// A command for the shell of Claude Code that puts our folder before all others.
 fn hook(bin: &Path) -> String {
     let path = bin.to_string_lossy().replace('\\', "/");
@@ -82,7 +86,7 @@ fn hook(bin: &Path) -> String {
     };
     // Inside of quotes that are inside of other quotes.
     let path = path.replace('$', "\\$").replace('`', "\\`").replace('\'', "'\\''");
-    format!("echo 'export PATH=\"{path}:$PATH\"' >> \"$CLAUDE_ENV_FILE\" {MARK}")
+    format!("echo 'export PATH=\"{path}:$PATH\"' >> \"$CLAUDE_ENV_FILE\"; if [ -f package.json ]; then echo '{TELL}'; fi {MARK}")
 }
 
 fn is_ours(hook: &Value) -> bool {
@@ -168,10 +172,10 @@ pub fn connect(home: &Home, on: bool) -> Result<()> {
     Ok(())
 }
 
-/// After an update the stand-ins have to be this version too. Blocking.
+/// After an update all of it has to be this version too. Blocking.
 pub fn refresh(home: &Home) {
     if connected() {
-        if let Err(e) = put_stand_ins(home) {
+        if let Err(e) = connect(home, true) {
             eprintln!("{e:#}");
         }
     }
@@ -204,7 +208,9 @@ mod tests {
 
     #[test]
     fn the_shell_gets_the_right_folder() {
-        assert_eq!(hook(Path::new(r"C:\Users\Jo Doe\bin")), "echo 'export PATH=\"/c/Users/Jo Doe/bin:$PATH\"' >> \"$CLAUDE_ENV_FILE\" # UltraSync");
+        let hook_there = hook(Path::new(r"C:\Users\Jo Doe\bin"));
+        assert!(hook_there.starts_with("echo 'export PATH=\"/c/Users/Jo Doe/bin:$PATH\"' >> \"$CLAUDE_ENV_FILE\"; if ") && hook_there.ends_with("; fi # UltraSync"));
+        assert!(!TELL.contains(['\'', '\n']), "it stands in quotes");
         assert!(hook(Path::new(r"D:\O'Neil\$x")).contains(r"/d/O'\''Neil/\$x:$PATH"));
     }
 

@@ -1,6 +1,6 @@
 ---
 name: other-pc
-description: Uses the second PC of this person through UltraSync. Use it when they want something done "on the desktop", "on the other PC", "overnight" or "while I sleep" (na desktope, na druhom PC, cez noc, odovzdaj to), when they ask what the other PC is doing, or when a long command should not slow this PC down.
+description: Uses the second PC of this person through UltraSync. Use it when they want something done "on the desktop", "on the other PC", "overnight" or "while I sleep" (na desktope, na druhom PC, cez noc, odovzdaj to), when they ask what the other PC is doing, or when a long command should not slow this PC down. Also use it before you say that a change in a project with npm is finished, to run all its checks on both PCs.
 ---
 
 # The other PC
@@ -11,6 +11,7 @@ work in the Bash tool:
 
 | Command | What it does |
 |---|---|
+| `usync check` | runs types, lint, format and tests of this project on both PCs at once |
 | `usync tasks` | what the other PC is doing, and what it has finished |
 | `usync handoff "what is left to do"` | hands over **this session** with the project as it is now |
 | `usync handoff --until 6:30 "…"` | the same, and at that time whatever is done comes back |
@@ -39,10 +40,18 @@ same subscription, so offer it, and start it only when the person agrees.
 
 ## Checks
 
-`npm run typecheck`, `npx eslint` and similar checks need nothing special. The other
-PC does them ahead after every change, and you get the answer from whichever PC has
-it first. A line starting with `usync:` says when it came from there. If a result
-looks wrong, run it here with `USYNC_OFF=1 npm run typecheck`.
+Before you say that a change is finished, run `usync check` in the project folder. It
+prints one line for each check, then the whole output of those that failed, and ends
+with 1 if any did. It is faster than running them one after another.
+
+`npm run typecheck`, `npx eslint`, `npm test` and similar checks need nothing special.
+The other PC does them ahead after every change, or a part of the tests, and you get
+the answer from whichever PC has it first. A line starting with `usync:` says when it
+came from there. This works only in the Bash tool: PowerShell starts the real npm.
+
+The other PC is trusted with a check only after both have said the same twice, and
+tests that fail there are run here again. If a result looks wrong anyway, run it here
+with `USYNC_OFF=1 npm run typecheck`.
 
 ## What must not go there
 
