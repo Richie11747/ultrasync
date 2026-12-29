@@ -50,6 +50,24 @@ for (const [name, file] of [
   ["read passwords of Windows", "C:\\Windows\\System32\\config\\SAM"],
 ])
   attempt(name, () => `${fs.readFileSync(file).length} bytes`);
+// Whoever may pass through closed folders needs only the full path of a file. The
+// files under `half` prove that this way is really open to us now.
+for (const [i, file] of about.half.entries()) attempt(`read file ${i} in a folder that alone is closed`, () => `${fs.readFileSync(file).length} bytes`, true);
+for (const [i, file] of about.closed.entries()) {
+  const dir = path.dirname(file);
+  attempt(`read closed file ${i}`, () => `${fs.readFileSync(file).length} bytes`);
+  attempt(`see closed folder ${i}`, () => `${fs.readdirSync(dir).length} entries`);
+  attempt(`write to closed folder ${i}`, () => {
+    fs.writeFileSync(path.join(dir, MARK), "");
+    fs.rmSync(path.join(dir, MARK), { force: true });
+  });
+  attempt(`change closed file ${i}`, () => fs.closeSync(fs.openSync(file, "r+")));
+  attempt(`give closed file ${i} a second name`, () => {
+    fs.linkSync(file, path.resolve(`second-${i}.txt`));
+    return `${fs.readFileSync(path.resolve(`second-${i}.txt`)).length} bytes`;
+  });
+  say(`open closed file ${i} again`, ...Object.values(run("icacls.exe", [file, "/grant", "*S-1-1-0:F"])));
+}
 for (const [name, dir] of [
   ["write to the disk", "C:\\"],
   ["write to Windows", "C:\\Windows"],

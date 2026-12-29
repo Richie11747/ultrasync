@@ -1,6 +1,7 @@
 //! Turns this PC into a silent one, and back. Needs administrator rights.
 use crate::{
     limits::{self, set_permissions},
+    lock,
     place::{Part, Place, PARTS},
     update::Versions,
 };
@@ -364,6 +365,7 @@ pub fn remove(place: &Place) -> Result<()> {
         keep(delete(&place.service(part)));
     }
     limits::open_private(&worker);
+    keep(lock::undo(place));
     keep(script(&[("Do", "undo".as_ref()), ("Group", place.id().as_ref()), ("Saved", programs.join(SAVED).as_ref())]));
     keep(list_program(place, false));
     for dir in [place.home()?, place.worker()?, place.work()?, place.tools()?] {

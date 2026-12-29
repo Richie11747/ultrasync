@@ -1,6 +1,6 @@
 //! The three services at work. Windows starts them, also when nobody is logged in.
 use crate::{
-    limits,
+    limits, lock,
     place::{Part, Place},
     update::Versions,
 };
@@ -38,6 +38,8 @@ use windows_service::{
 /// A new version has this long to reach its owner.
 const TRIAL: Duration = Duration::from_secs(120);
 
+/// Whether commands may pass through closed folders, see [`lock`].
+static PASS: OnceLock<bool> = OnceLock::new();
 static CALL: OnceLock<(Part, Place)> = OnceLock::new();
 define_windows_service!(entry, service);
 
@@ -48,7 +50,9 @@ pub fn run(part: Part, place: Place) -> Result<()> {
         Part::Worker => {
             log::to_file(&place.work()?.join("logs"), "worker")?;
             let own = place.work()?.join("home");
-            limits::drop_privileges(false)?;
+            let pass = lock::held(&place);
+            limits::drop_privileges(pass)?;
+            let _ = PASS.set(pass);
             job::protect_us(false)?;
             limits::clean_environment(&own)?;
             limits::help_node(&own)?;
@@ -123,9 +127,26 @@ async fn work(part: Part, place: &Place) -> Result<()> {
             // The other PC may be asleep or closed until the morning.
             job::stay_awake_while(worker::busy);
             let home = Home::open(Some(place.worker()?))?;
-            apart::serve(home, &place.pipe(part), Some(&place.account(Part::Receiver))).await
+            let (pipe, from) = (place.pipe(part), place.account(Part::Receiver));
+            tokio::select! {
+                r = apart::serve(home, &pipe, Some(&from)) => r,
+                e = other_rights(place) => Err(e),
+            }
         }
         Part::Manager => manager_part(place).await,
+    }
+}
+
+/// Waits until this process should have other rights than at its start. It cannot
+/// change them itself, so it ends and Windows starts it again.
+async fn other_rights(place: &Place) -> anyhow::Error {
+    let pass = PASS.get().copied().unwrap_or(false);
+    loop {
+        sleep(Duration::from_secs(3)).await;
+        // A right that is no longer safe does not wait for the end of a command.
+        if lock::held(place) != pass && (pass || !worker::busy()) {
+            return anyhow::anyhow!("starting again, because commands may {} pass through folders", if pass { "no longer" } else { "now" });
+        }
     }
 }
 
@@ -206,6 +227,8 @@ async fn manager_part(place: &Place) -> Result<()> {
     versions.tidy();
     // Disks that were connected since the last start.
     limits::close_private(&place.account(Part::Worker));
+    let all = place.clone();
+    std::thread::spawn(move || lock::keep(&all));
     let from = place.account(Part::Receiver);
     let mut listener = Listener::new(&place.pipe(Part::Manager), Some(&from))?;
     let mut trial = versions.on_trial().then(|| Instant::now() + TRIAL);

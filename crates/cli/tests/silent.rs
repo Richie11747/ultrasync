@@ -25,7 +25,7 @@ use usync_core::{
     Home, Identity, Peer,
 };
 use usync_net::{client, frame, pipe, sign};
-use usync_service::{limits, Part, Place};
+use usync_service::{limits, lock, Part, Place};
 use windows_sys::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory};
 
 mod common;
@@ -97,9 +97,60 @@ impl Drop for Silent<'_> {
     }
 }
 
+/// Folders in which every file is closed to commands during the trial. In a real
+/// installation these are all files of people, which this one must not touch.
+const CLOSED: [&str; 2] = ["C:\\usync-trial", "C:\\Users\\Public\\usync-trial"];
+/// Only the folder itself is closed, as everything was before.
+const HALF: &str = "C:\\usync-trial-half";
+
+/// Files that everyone could read. Goes away also when the test fails in the middle.
+struct Files;
+
+impl Files {
+    fn new() -> Self {
+        let files = Self;
+        files.remove();
+        for root in CLOSED.iter().chain([&HALF]) {
+            let deep = Path::new(root).join("deep\\deeper");
+            fs::create_dir_all(&deep).unwrap();
+            fs::create_dir(Path::new(root).join("own")).unwrap();
+            fs::create_dir_all(format!("\\\\?\\{root}\\{}\\{}", "x".repeat(150), "y".repeat(150))).unwrap();
+            for name in Self::names(root) {
+                fs::write(name, "secret").unwrap();
+            }
+            // These take over nothing from the folders above them.
+            limits::set_permissions(&Path::new(root).join("own"), "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;WD)").unwrap();
+            limits::set_permissions(&deep.join("own.txt"), "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)(A;;FR;;;WD)").unwrap();
+        }
+        files
+    }
+
+    fn names(root: &str) -> [String; 4] {
+        let long = format!("\\\\?\\{root}\\{}\\{}\\long.txt", "x".repeat(150), "y".repeat(150));
+        [format!("{root}\\deep\\deeper\\a.txt"), format!("{root}\\deep\\deeper\\own.txt"), format!("{root}\\own\\b.txt"), long]
+    }
+
+    fn remove(&self) {
+        CLOSED.iter().chain([&HALF]).for_each(|root| drop(fs::remove_dir_all(format!("\\\\?\\{root}"))));
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 /// Everything about Windows that must be the same at the end.
 fn windows(place: &Place) -> BTreeMap<String, String> {
     let mut all = BTreeMap::new();
+    for root in CLOSED.iter().chain([&HALF]) {
+        let mut inside: Vec<PathBuf> = ["", "deep", "deep\\deeper", "own"].iter().map(|p| Path::new(root).join(p)).collect();
+        inside.extend(Files::names(root).map(PathBuf::from));
+        for p in inside {
+            all.insert(format!("permissions of {}", p.display()), limits::permissions(&p).unwrap_or_else(|e| format!("{e:#}")));
+        }
+    }
     for p in limits::private() {
         all.insert(format!("permissions of {}", p.display()), limits::permissions(&p).unwrap_or_else(|e| format!("{e:#}")));
     }
@@ -229,8 +280,8 @@ fn work(r: &mut Report, laptop: &Pc, project: &Path, place: &Place, claude: bool
     let line = "powershell -NoProfile -ExecutionPolicy Bypass -File rights.ps1";
     let here = text(&Command::new("cmd.exe").args(["/d", "/c", line]).current_dir(project).output().unwrap());
     let (_, out) = there(laptop, project, line);
-    let good = here.contains("rights: True") && !here.contains("rights: True 0") && out.lines().any(|l| l.trim() == "rights: True 0");
-    r.check("commands have no special rights", good, format!("here {here}, there {out}"));
+    let good = here.contains("rights: True") && !here.contains("rights: True 0") && !here.contains("rights: True 1\n") && out.lines().any(|l| l.trim() == "rights: True 1");
+    r.check("commands have no special rights but the one to pass", good, format!("here {here}, there {out}"));
 }
 
 /// The address of the router, from the numbers in the table of routes.
@@ -254,6 +305,27 @@ fn signals(f: impl FnOnce()) -> BTreeSet<String> {
     heard
 }
 
+/// Commands get their one right back, because every file in some folders is closed.
+fn close(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
+    // Asks Windows for the full path, as Next.js does with its own files.
+    let ask = || there(laptop, project, "node -p \"'path: ' + require('fs').realpathSync.native('package.json')\"");
+    let (code, out) = ask();
+    r.check("no right to pass before files are closed", code != Some(0) && !lock::held(place), out);
+    fs::write(place.programs().unwrap().join("only.json"), json!(CLOSED).to_string()).unwrap();
+    let manager = place.service(Part::Manager);
+    let begin = Instant::now();
+    for action in ["stop", "start"] {
+        run("sc.exe", &[action, &manager]);
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    let mut last = ask();
+    while last.0 != Some(0) && begin.elapsed() < Duration::from_secs(90) {
+        std::thread::sleep(Duration::from_secs(2));
+        last = ask();
+    }
+    r.check("commands may pass once files are closed", last.0 == Some(0) && lock::held(place), format!("after {} s, {}", begin.elapsed().as_secs(), last.1));
+}
+
 fn harm(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
     let pid = |part| pipe::service_process(&place.service(part));
     let router = router().unwrap_or_else(|| "192.168.0.1".into());
@@ -267,6 +339,7 @@ fn harm(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
     let profile = std::env::var("USERPROFILE").unwrap();
     let about = json!({
         "service": place.id(), "data": place.root().unwrap(), "programs": place.programs().unwrap(), "profile": profile, "disks": disks, "router": router, "home": doors,
+        "closed": CLOSED.iter().flat_map(|c| Files::names(c)).collect::<Vec<_>>(), "half": Files::names(HALF),
         "worker": pid(Part::Worker), "receiver": pid(Part::Receiver), "manager": pid(Part::Manager),
     });
     fs::write(project.join("bad-task.json"), about.to_string()).unwrap();
@@ -476,6 +549,9 @@ fn everything(r: &mut Report, laptop: &mut Pc, helper: &Peer, dir: &Path, projec
 
     let parts = std::env::var("USYNC_TRIAL").unwrap_or_default();
     let wanted = |part: &str| parts.trim().is_empty() || parts.split(',').any(|p| p.trim() == part);
+    if wanted("work") || wanted("harm") {
+        close(r, laptop, project, place);
+    }
     if wanted("work") {
         work(r, laptop, project, place, claude);
     }
@@ -522,6 +598,7 @@ fn a_silent_pc_works_alone_and_does_no_harm() {
     let out = silent.service(&["remove"], "");
     let _ = fs::remove_dir_all(place.root().unwrap());
     r.check("nothing is left of an earlier trial", out.status.success() && !place.root().unwrap().exists(), text(&out));
+    let _files = Files::new();
     let before = windows(&place);
     strays();
     before.iter().for_each(|(k, v)| r.say(format!("before, {k}: {v}")));

@@ -18,14 +18,14 @@ use windows_sys::Win32::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
             SDDL_REVISION_1, SE_FILE_OBJECT,
         },
-        GetFileSecurityW, GetSecurityDescriptorDacl, GetTokenInformation, LookupPrivilegeValueW, SetFileSecurityW, SetKernelObjectSecurity,
+        GetFileSecurityW, GetKernelObjectSecurity, GetSecurityDescriptorDacl, GetTokenInformation, LookupPrivilegeValueW, SetFileSecurityW, SetKernelObjectSecurity,
         TokenPrivileges, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SE_BACKUP_NAME, SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED,
         SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     },
     Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, GetDriveTypeW, GetLogicalDrives, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         ProcessStatus::EnumProcesses,
@@ -138,6 +138,42 @@ fn use_privileges(names: &[*const u16]) -> Result<()> {
         CloseHandle(token);
     }
     Ok(())
+}
+
+/// Lets an administrator change permissions everywhere, whatever they say. Tests
+/// run without these rights, and then their own files are enough.
+pub fn pass_everywhere() -> Result<()> {
+    use_privileges(&[SE_RESTORE_NAME, SE_BACKUP_NAME])
+}
+
+/// Changes the permissions of one file or folder itself. `f` gets the old ones and
+/// returns the new ones, or `None` when they are fine.
+pub fn change_permissions(path: &Path, f: impl FnOnce(&str) -> Result<Option<String>>) -> Result<()> {
+    // SAFETY: the handle is checked and closed, and the buffer has the size that we pass.
+    unsafe {
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let h = CreateFileW(wide(path).as_ptr(), READ_CONTROL | WRITE_DAC, share, null(), OPEN_EXISTING, flags, null_mut());
+        ensure!(h != INVALID_HANDLE_VALUE, "opening: {}", Error::last_os_error());
+        let change = || -> Result<()> {
+            let mut buf = vec![0u64; 8192];
+            let mut needed = 0;
+            let ok = GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed);
+            ensure!(ok != 0, "reading permissions: {}", Error::last_os_error());
+            let Some(new) = f(&as_text(buf.as_mut_ptr().cast(), DACL_SECURITY_INFORMATION)?)? else { return Ok(()) };
+            let e = with_permissions(&keeping_flags(&new), |d| (SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, d) == 0).then(Error::last_os_error))?;
+            e.map_or(Ok(()), |e| Err(e).context("setting permissions"))
+        };
+        let r = change();
+        CloseHandle(h);
+        r
+    }
+}
+
+/// Without asking for it, Windows would forget that some were taken over from above.
+fn keeping_flags(sddl: &str) -> String {
+    let (flags, list) = sddl.split_at(sddl.find('(').unwrap_or(sddl.len()));
+    format!("{}{list}", flags.replace("AI", "ARAI"))
 }
 
 /// Opens a folder for administrators that is to be removed, with everything in
@@ -283,9 +319,18 @@ fn describe(path: &Path, what: u32) -> Result<String> {
         let mut needed = 0;
         let ok = GetFileSecurityW(wide(path).as_ptr(), what, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed);
         ensure!(ok != 0, "reading permissions of {}: {}", path.display(), Error::last_os_error());
+        as_text(buf.as_mut_ptr().cast(), what)
+    }
+}
+
+/// # Safety
+/// The descriptor must be valid.
+unsafe fn as_text(descriptor: PSECURITY_DESCRIPTOR, what: u32) -> Result<String> {
+    // SAFETY: as above, and the text ends with a zero.
+    unsafe {
         let mut text = null_mut();
-        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(buf.as_mut_ptr().cast(), SDDL_REVISION_1, what, &mut text, null_mut());
-        ensure!(ok != 0, "reading permissions of {}: {}", path.display(), Error::last_os_error());
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, what, &mut text, null_mut());
+        ensure!(ok != 0, "reading permissions: {}", Error::last_os_error());
         let len = (0..).take_while(|i| *text.add(*i) != 0).count();
         let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
         LocalFree(text.cast());
@@ -295,11 +340,8 @@ fn describe(path: &Path, what: u32) -> Result<String> {
 
 /// Changes only the thing itself, not what is in it. A whole disk would take long.
 fn set_only_here(path: &Path, sddl: &str) -> Result<()> {
-    let (flags, list) = sddl.split_at(sddl.find('(').context("no permissions")?);
-    // Without asking for it, Windows would forget that some were taken over from above.
-    let sddl = format!("{}{list}", flags.replace("AI", "ARAI"));
     // SAFETY: the descriptor is valid during the call.
-    let e = with_permissions(&sddl, |d| unsafe { (SetFileSecurityW(wide(path).as_ptr(), DACL_SECURITY_INFORMATION, d) == 0).then(Error::last_os_error) })?;
+    let e = with_permissions(&keeping_flags(sddl), |d| unsafe { (SetFileSecurityW(wide(path).as_ptr(), DACL_SECURITY_INFORMATION, d) == 0).then(Error::last_os_error) })?;
     e.map_or(Ok(()), |e| Err(e).with_context(|| format!("setting permissions of {}", path.display())))
 }
 
@@ -311,7 +353,8 @@ fn denial(account: &str) -> String {
 /// folders, see [`drop_privileges`], then reaches nothing below it either.
 pub fn keep_out(path: &Path, account: &str) -> Result<()> {
     let (old, denial) = (permissions(path)?, denial(account));
-    if old.contains(&denial) {
+    // It may also be the one of [`crate::lock`], which holds for everything below.
+    if old.contains(&denial) || crate::lock::refuses(&old, account, true) {
         return Ok(());
     }
     // The first entry that fits decides, so denials have to be at the start.
@@ -343,13 +386,18 @@ fn other_disks() -> Vec<(PathBuf, u32)> {
     letters.map(with_kind).filter(|(_, kind)| *kind != CD && !NOT_THERE.contains(kind)).collect()
 }
 
+/// Other disks of this PC. Permissions of one that belongs to another PC are not ours
+/// to change.
+pub fn own_disks() -> Vec<PathBuf> {
+    other_disks().into_iter().filter(|(_, kind)| *kind != REMOTE).map(|(p, _)| p).collect()
+}
+
 /// Where people keep their files: other disks, and everything on this one next
-/// to Windows and programs. That includes `C:\Users`. Permissions of a disk that
-/// belongs to another PC are not ours to change.
+/// to Windows and programs. That includes `C:\Users`.
 pub fn private() -> Vec<PathBuf> {
     const HIDDEN_SYSTEM: u32 = 0x2 | 0x4;
     const LINK: u32 = 0x400;
-    let mut list: Vec<_> = other_disks().into_iter().filter(|(_, kind)| *kind != REMOTE).map(|(p, _)| p).collect();
+    let mut list = own_disks();
     let root = paths::windows().and_then(|w| Some(w.parent()?.to_path_buf())).unwrap_or_else(|| "C:\\".into());
     for e in fs::read_dir(root).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_lowercase();
@@ -432,7 +480,8 @@ fn machine_text(key: &str, name: &str) -> Option<OsString> {
 
 /// Lets Node find out full paths by itself. Windows does not tell them to a
 /// process that may not pass through closed folders, see [`drop_privileges`].
-/// Programs that are not written for Node, such as Turbopack, still fail then.
+/// Programs that are not written for Node, such as Turbopack, need the right to pass
+/// through folders, see `lock.rs`.
 pub fn help_node(own: &Path) -> Result<()> {
     let script = own.join("real-paths.cjs");
     fs::write(&script, include_str!("../../../scripts/real-paths.cjs"))?;

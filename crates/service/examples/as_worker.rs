@@ -3,13 +3,20 @@
 //! no privileges. What it can read is still decided by your account.
 //!
 //!   cargo run --example as_worker -- <folder> <command line>
+//!
+//! With the variable USYNC_PASS it may pass through closed folders, as the worker
+//! may once all files of people are closed, see `lock.rs`.
+//!
+//! Programs that talk to each other need USYNC_PIPES here: pipes belong to whoever
+//! made them, and that is your account, not the worker's as in the real service. With
+//! it the command can also write wherever you can.
 use std::{env, ffi::OsStr, io::Error, os::windows::ffi::OsStrExt, path::Path, process::Command, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW},
-        CreateRestrictedToken, GetSecurityDescriptorDacl, GetTokenInformation, SetKernelObjectSecurity, SetTokenInformation, TokenDefaultDacl, TokenLogonSid, TokenPrivileges, PSID,
-        DACL_SECURITY_INFORMATION, SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_PRIVILEGES, WRITE_RESTRICTED,
+        CreateRestrictedToken, GetSecurityDescriptorDacl, GetTokenInformation, LookupPrivilegeValueW, SetKernelObjectSecurity, SetTokenInformation, TokenDefaultDacl, TokenLogonSid, TokenPrivileges, PSID,
+        DACL_SECURITY_INFORMATION, SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_PRIVILEGES, WRITE_RESTRICTED, LUID_AND_ATTRIBUTES, SE_CHANGE_NOTIFY_NAME,
     },
     System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, INFINITE,
@@ -42,11 +49,25 @@ unsafe fn token() -> HANDLE {
     check(GetTokenInformation(own, TokenLogonSid, buf.as_mut_ptr().cast(), size, &mut size), "logon");
     let logon = (*buf.as_ptr().cast::<TOKEN_GROUPS>()).Groups[0].Sid;
     // The same four that Windows gives a service with a restricted SID.
-    let only = [sid(WORKER), sid("S-1-1-0"), logon, sid("S-1-5-33")].map(|s| SID_AND_ATTRIBUTES { Sid: s, Attributes: 0 });
+    let mut only = vec![sid(WORKER), sid("S-1-1-0"), logon, sid("S-1-5-33")];
+    if env::var_os("USYNC_PIPES").is_some() {
+        only.push(sid(&usync_core::account::own().unwrap()));
+    }
+    let only: Vec<_> = only.into_iter().map(|s| SID_AND_ATTRIBUTES { Sid: s, Attributes: 0 }).collect();
     let mut all = vec![0u64; 512];
     let mut size = (all.len() * 8) as u32;
     check(GetTokenInformation(own, TokenPrivileges, all.as_mut_ptr().cast(), size, &mut size), "privileges");
-    let all = all.as_ptr().cast::<TOKEN_PRIVILEGES>();
+    let all = all.as_mut_ptr().cast::<TOKEN_PRIVILEGES>();
+    if env::var_os("USYNC_PASS").is_some() {
+        let mut pass = std::mem::zeroed();
+        check(LookupPrivilegeValueW(null(), SE_CHANGE_NOTIFY_NAME, &mut pass), "the right to pass");
+        let entries = (&raw mut (*all).Privileges).cast::<LUID_AND_ATTRIBUTES>();
+        // The last one takes its place in the list of what is given up.
+        let last = (*all).PrivilegeCount as usize - 1;
+        let at = (0..=last).find(|i| (*entries.add(*i)).Luid.LowPart == pass.LowPart).expect("everyone has it");
+        *entries.add(at) = *entries.add(last);
+        (*all).PrivilegeCount -= 1;
+    }
     let mut t = null_mut();
     let ok = CreateRestrictedToken(own, WRITE_RESTRICTED, 0, null(), (*all).PrivilegeCount, (&raw const (*all).Privileges).cast(), only.len() as u32, only.as_ptr(), &mut t);
     check(ok, "restricted token");

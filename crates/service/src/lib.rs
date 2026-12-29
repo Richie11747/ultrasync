@@ -7,6 +7,7 @@
 pub mod install;
 pub mod limits;
 pub mod place;
+pub mod lock;
 mod run;
 mod update;
 
