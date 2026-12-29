@@ -5,8 +5,7 @@
 //! An answer of the other PC counts only after both said the same twice, and is
 //! compared again from time to time. In doubt, this PC decides, as it always did.
 //!
-//! All tests are one of these checks too. When their result is not ready yet, each
-//! PC runs a part of them.
+//! All tests are one of these checks too, but only a success of the other PC counts.
 use crate::{
     care::Care,
     checks::{self, Kind},
@@ -45,8 +44,6 @@ const UNSEEN: u32 = 10;
 const MAX: usize = 100;
 /// More output than this is not from a check that anyone reads.
 const MAX_OUTPUT: usize = 1 << 20;
-/// Tests that take fewer milliseconds are not worth running in parts.
-const PARTS: u64 = if cfg!(debug_assertions) { 800 } else { 8000 };
 /// Another command there needs a moment to end.
 const BUSY: Duration = Duration::from_millis(500);
 /// Exit code for: the packages of this project are not there yet.
@@ -99,8 +96,6 @@ pub enum Where {
     Both,
     /// Only there, because this PC has no power to spare.
     There,
-    /// The first half of the tests here, the second one there.
-    Split,
 }
 
 impl Known {
@@ -167,8 +162,6 @@ struct Attempt {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Want {
     pub line: String,
-    /// The whole command, if this is only a part of the tests.
-    pub whole: String,
     pub kind: Kind,
 }
 
@@ -188,8 +181,6 @@ struct Project {
     /// Takes what is in the queue to the other PC, which can do only one thing at a
     /// time in a project, but in several steps.
     runner: Option<AbortHandle>,
-    /// Since when all tests run there.
-    testing: Option<Instant>,
     /// The list of packages that is being installed there. This takes minutes, so it
     /// goes on when files change, and nobody waits for it.
     installing: Option<String>,
@@ -207,7 +198,6 @@ impl Project {
             self.end();
         }
         self.queue.clear();
-        self.testing = None;
         self.attempts.retain(|_, a| a.result.borrow().is_some());
     }
 
@@ -254,6 +244,7 @@ pub struct Ahead {
     care: Arc<Care>,
     known: Mutex<Vec<Known>>,
     projects: Mutex<HashMap<PathBuf, Project>>,
+    looking: Mutex<()>,
     battery: fn() -> bool,
 }
 
@@ -289,16 +280,6 @@ struct Batch<'a> {
     codes: Vec<i32>,
 }
 
-impl Batch<'_> {
-    /// When everything before the tests has ended, they begin.
-    fn tests_begin(&self) {
-        let left: Vec<&Want> = self.waiting.iter().flatten().map(|w| &w.want).collect();
-        if left.iter().all(|w| w.kind != Kind::Looks) && left.iter().any(|w| w.kind == Kind::Tests && w.line == w.whole) {
-            self.ahead.with(self.dir, |p| _ = p.testing.get_or_insert_with(Instant::now));
-        }
-    }
-}
-
 impl Screen for Batch<'_> {
     fn output(&mut self, _: &[u8]) -> Result<()> {
         Ok(())
@@ -320,7 +301,7 @@ impl Screen for Batch<'_> {
                 None => _ = w.out.send(Some(Err("too much output, or none".into()))),
                 Some((place, output)) => {
                     let said = Said { code: e.code, output: checks::moved(output, place.trim(), &self.dir.to_string_lossy()), ms: e.ms };
-                    if w.want.kind == Kind::Other || self.ahead.change(self.dir, &w.want.whole, |k| k.clean) {
+                    if w.want.kind == Kind::Other || self.ahead.change(self.dir, &w.want.line, |k| k.clean) {
                         let _ = w.out.send(Some(Ok(said)));
                     } else {
                         self.held.push((w, said));
@@ -328,7 +309,6 @@ impl Screen for Batch<'_> {
                 }
             }
         }
-        self.tests_begin();
         Ok(())
     }
 
@@ -344,7 +324,7 @@ impl Ahead {
             eprintln!("{e:#}");
             None
         });
-        Arc::new(Self { hub, care, known: Mutex::new(known.unwrap_or_default()), projects: Default::default(), battery })
+        Arc::new(Self { hub, care, known: Mutex::new(known.unwrap_or_default()), projects: Default::default(), looking: Default::default(), battery })
     }
 
     fn save(&self) {
@@ -395,6 +375,8 @@ impl Ahead {
 
     /// Looks what the project is like now. Blocking.
     fn look(&self, dir: &Path) -> Result<String> {
+        // One that began earlier must not end later and bring old files back.
+        let _one = self.looking.lock().unwrap();
         let before = self.projects.lock().unwrap().entry(dir.into()).or_default().look.clone();
         let now = before.again(dir)?;
         let key = now.key();
@@ -444,12 +426,7 @@ impl Ahead {
         }
         // Then the other PC has no time for minutes.
         let run = if self.with(dir, |p| p.installing.is_some()) { Where::Here } else { known.way(self.strained(&peer)) };
-        if run == Where::Both && known.kind == Kind::Tests && known.here >= PARTS && self.with(dir, |p| better_in_parts(p.testing, &known)) {
-            self.with(dir, Project::stop);
-            self.want(&peer, dir, &key, vec![Want { line: checks::part(line, 2, 2), whole: line.into(), kind: known.kind }]);
-            return Ok(Answer { key, run: Where::Split, said: None });
-        }
-        self.want(&peer, dir, &key, vec![Want { line: line.into(), whole: line.into(), kind: known.kind }]);
+        self.want(&peer, dir, &key, vec![Want { line: line.into(), kind: known.kind }]);
         Ok(Answer { key, run, said: None })
     }
 
@@ -491,7 +468,7 @@ impl Ahead {
     }
 
     /// What the other PC says about these files, as soon as it is done.
-    pub async fn wait(&self, dir: &Path, line: &str, key: &str) -> Result<Said> {
+    async fn wait(&self, dir: &Path, line: &str, key: &str) -> Result<Said> {
         let mut result = {
             let projects = self.projects.lock().unwrap();
             let attempt = projects.get(dir).filter(|p| p.key == key).and_then(|p| p.attempts.get(line));
@@ -499,6 +476,14 @@ impl Ahead {
         };
         let r = result.wait_for(|r| r.is_some()).await.context("the files have changed")?.clone();
         r.context("no result")?.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// The same for someone who takes it for the result.
+    pub async fn answer(&self, dir: &Path, line: &str, key: &str) -> Result<Said> {
+        let said = self.wait(dir, line, key).await?;
+        let tests = checks::kind_of_line(dir, line) == Some(Kind::Tests);
+        ensure!(said.code == 0 || !tests, "tests that fail there may only have run out of time");
+        Ok(said)
     }
 
     /// Someone got an answer. `here` is what this PC said, if it was done, and
@@ -556,7 +541,6 @@ impl Ahead {
     async fn work(&self, peer: &Peer, dir: &Path) {
         loop {
             let (look, waiting) = self.with(dir, |p| {
-                p.testing = None;
                 // What is quick goes first, and the rest in its order.
                 p.queue.sort_by_key(|w| w.want.kind);
                 let n = if p.alone { p.queue.len().min(1) } else { p.queue.len() };
@@ -587,7 +571,7 @@ impl Ahead {
         failed.into_iter().for_each(|w| _ = w.out.send(Some(Err(why.clone()))));
         if complete && (b.changed == 0 || other) {
             for (w, said) in b.held {
-                self.change(dir, &w.want.whole, |k| k.clean |= b.changed == 0);
+                self.change(dir, &w.want.line, |k| k.clean |= b.changed == 0);
                 let _ = w.out.send(Some(Ok(said)));
             }
         } else if b.held.len() > 1 && b.changed > 0 {
@@ -600,7 +584,7 @@ impl Ahead {
             for (w, _) in b.held {
                 // Whoever changes files does more than look, and nobody would get them.
                 if b.changed > 0 {
-                    self.change(dir, &w.want.whole, |k| k.different = DOUBTS);
+                    self.change(dir, &w.want.line, |k| k.different = DOUBTS);
                 }
                 let _ = w.out.send(Some(Err(if b.changed > 0 { "it changes files".into() } else { why.clone() })));
             }
@@ -616,12 +600,10 @@ impl Ahead {
         steps.extend(b.waiting.iter().flatten().map(|w| Step {
             line: format!("cd & {}", w.want.line),
             needed: false,
-            // A part of the tests leaves room for others.
-            together: w.want.kind == Kind::Looks || w.want.line != w.want.whole,
+            together: w.want.kind == Kind::Looks,
         }));
         let secrets = self.hub.home.config()?.may_send_secrets(b.dir);
         let checks = look.sent(b.dir, "checks", secrets).stepping(steps);
-        b.tests_begin();
         self.patiently(peer, &checks, b).await?;
         if b.codes.first() == Some(&NO_PACKAGES) {
             println!("installing packages of {} on {}", b.dir.display(), peer.name);
@@ -676,24 +658,13 @@ impl Ahead {
                 let (me, d) = (self.clone(), dir.clone());
                 let Ok(Ok(key)) = tokio::task::spawn_blocking(move || me.look(&d)).await else { continue };
                 if self.projects.lock().unwrap().get(&dir).is_some_and(|p| p.calm) {
-                    let want = |k: &Known| Want { line: k.line.clone(), whole: k.line.clone(), kind: k.kind };
+                    let want = |k: &Known| Want { line: k.line.clone(), kind: k.kind };
                     self.want(&peer, &dir, &key, known.iter().filter(|k| k.dir == dir).map(want).collect());
                 }
             }
             // Looking may cost at most a twentieth of one processor.
             pause = EVERY.max(begin.elapsed() * 20);
         }
-    }
-}
-
-/// Whether tests are done sooner when both PCs run a part than when this one runs
-/// all of them against the other one, which may have begun already.
-fn better_in_parts(testing: Option<Instant>, known: &Known) -> bool {
-    match testing {
-        Some(since) => known.there.saturating_sub(since.elapsed().as_millis() as u64) > known.here * 6 / 10,
-        // Something quick may run there now. It begins again later, since nobody waits
-        // for it.
-        None => true,
     }
 }
 
@@ -737,13 +708,6 @@ mod tests {
         assert!(k.trusted() && k.counts(&out(5)) && !k.counts(&Said { code: 1, ..out(5) }));
         k.compare(&out(5), &out(4));
         assert!(!k.trusted());
-    }
-
-    #[test]
-    fn tests_run_in_parts_unless_the_other_pc_is_nearly_done() {
-        let k = Known { kind: Kind::Tests, here: 20_000, there: 25_000, ..Default::default() };
-        let since = |s| Instant::now().checked_sub(Duration::from_secs(s));
-        assert!(better_in_parts(None, &k) && better_in_parts(since(5), &k) && !better_in_parts(since(20), &k));
     }
 
     #[test]

@@ -45,8 +45,8 @@ prints one line for each check, then the whole output of those that failed, and 
 with 1 if any did. It is faster than running them one after another.
 
 `npm run typecheck`, `npx eslint`, `npm test` and similar checks need nothing special.
-The other PC does them ahead after every change, or a part of the tests, and you get
-the answer from whichever PC has it first. A line starting with `usync:` says when it
+The other PC does them ahead after every change, and you get the answer from
+whichever PC has it first. A line starting with `usync:` says when it
 came from there. This works only in the Bash tool: PowerShell starts the real npm.
 
 The other PC is trusted with a check only after both have said the same twice, and

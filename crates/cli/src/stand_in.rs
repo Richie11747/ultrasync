@@ -1,8 +1,7 @@
 //! `npm.exe` and `npx.exe` in the folder `bin` are this same program, and Claude
 //! Code finds them before the real ones. They run the real program and change
 //! nothing about it. Only when it is a check whose output nobody watches, the
-//! other PC may have the answer already or do a part of the tests, see
-//! `usync_app::ahead`.
+//! other PC may have the answer already, see `usync_app::ahead`.
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -152,30 +151,10 @@ pub fn run(program: &str) -> Result<i32> {
         }
         eprintln!("usync: the other PC has not finished, running here");
     }
-    let command = |more: &[String]| {
-        let mut c = Command::new(&real);
-        c.args(&words).args(more);
-        c
-    };
-    if way == "split" {
-        // The words that npm passes on come after two dashes.
-        let half = |i| [if program == "npm" && !words.iter().any(|w| w == "--") { vec!["--".to_string()] } else { vec![] }, vec![format!("--shard={i}/2")]].concat();
-        let first = Local::start(command(&half(1)), true)?.end()?;
-        let there = ask("check_wait", json!({ "key": key, "line": checks::part(&line, 2, 2) }), PATIENCE);
-        let second = match there.filter(|said| said["code"] == 0) {
-            Some(said) => {
-                show(false, said["output"].as_str().unwrap_or_default().as_bytes());
-                eprintln!("usync: the second half of the tests ran on the other PC");
-                done(None, false);
-                0
-            }
-            // A failure there may only mean that it is slower.
-            None => Local::start(command(&half(2)), true)?.end()?,
-        };
-        return Ok(if first == 0 { second } else { first });
-    }
     let race = way == "both";
-    let mut local = Local::start(command(&[]), !race)?;
+    let mut command = Command::new(&real);
+    command.args(&words);
+    let mut local = Local::start(command, !race)?;
     if !race {
         let code = local.end()?;
         if let Some(said) = local.said(code) {

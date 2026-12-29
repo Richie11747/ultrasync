@@ -34,8 +34,8 @@ pub enum Kind {
     /// It only looks at the project, and says the same everywhere.
     #[default]
     Looks,
-    /// All tests of the project. They can be run in parts, and only a success of
-    /// another PC counts: a slower one may just run out of time.
+    /// All tests of the project. Only a success of another PC counts: a slower one may
+    /// just run out of time.
     Tests,
     /// Anything else, for example a build. Nobody runs it without being asked.
     Other,
@@ -117,12 +117,6 @@ pub fn usual(program: &str, mut words: Vec<String>) -> Vec<String> {
         }
     }
     words
-}
-
-/// The same command for only one part of the tests.
-pub fn part(line: &str, i: usize, of: usize) -> String {
-    let npm = line.split_whitespace().next() == Some("npm") && !line.contains(" -- ");
-    format!("{line}{} --shard={i}/{of}", if npm { " --" } else { "" })
 }
 
 /// The same for a whole command line.
@@ -250,10 +244,8 @@ mod tests {
         let out = |time: &str| format!("\u{1b}[2m Test Files \u{1b}[22m 1 failed | 41 passed (42)\n      Tests  1 failed | 380 passed (381)\n   Duration  {time}s\n");
         assert_eq!(counts(&out("27.85")), ["Test Files 1 failed | 41 passed (42)", "Tests 1 failed | 380 passed (381)"]);
         assert_eq!(counts(&out("1")), counts(&out("2")));
-        assert_eq!((part("npm test", 2, 3), part("npm run test -- --silent", 1, 2)), ("npm test -- --shard=2/3".into(), "npm run test -- --silent --shard=1/2".into()));
         let usual = |line: &str| usual("npm", line.split(' ').map(String::from).collect()).join(" ");
         assert_eq!((usual("test"), usual("t -- --silent"), usual("run-script lint"), usual("run lint")), ("run test".into(), "run test -- --silent".into(), "run lint".into(), "run lint".into()));
-        assert_eq!(part("npx vitest run", 1, 2), "npx vitest run --shard=1/2");
     }
 
     #[test]

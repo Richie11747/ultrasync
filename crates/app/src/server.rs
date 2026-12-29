@@ -416,7 +416,7 @@ impl App {
                 tools::continue_session(&dir, &session, &say)?;
             }
             Check { dir, line } => return Ok(json!(self.ahead.ask(&dir, &line).await?)),
-            CheckWait { dir, line, key } => return Ok(json!(self.ahead.wait(&dir, &line, &key).await?)),
+            CheckWait { dir, line, key } => return Ok(json!(self.ahead.answer(&dir, &line, &key).await?)),
             CheckDone { dir, line, key, here, waited, ready, rough } => self.ahead.done(dir, line, key, here, waited, ready, rough),
             CheckPlan { dir } => {
                 let lines = self.review.chosen(&dir).unwrap_or_else(|| checks::offered(&dir).into_iter().filter(|l| checks::kind_of_line(&dir, l).is_some()).collect());

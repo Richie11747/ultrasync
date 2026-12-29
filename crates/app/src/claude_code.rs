@@ -16,7 +16,7 @@ pub const STAND_INS: [&str; 2] = ["npm", "npx"];
 pub const STAND_INS_NOTE: &str = "stand-ins.txt";
 const NOTE: &str = "UltraSync put these programs here for Claude Code. npm.exe and npx.exe start the real
 npm and npx. Only a check such as \"tsc --noEmit\" or tests may come from your other PC,
-which has done it ahead or does a part of it. Turn it off in UltraSync, and this folder goes away.
+which has done it ahead. Turn it off in UltraSync, and this folder goes away.
 ";
 /// Our entry in the settings is recognized by this comment.
 const MARK: &str = "# UltraSync";
