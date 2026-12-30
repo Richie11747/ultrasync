@@ -115,7 +115,7 @@ typescript-eslint 8.78 does not take TypeScript 7 yet, so a project needs both f
 
 On 2026-12-29 a desktop with an i5-6400 (4 cores, 8 GB, Windows 10) worked as a silent PC
 for a laptop with 12 threads (Windows 11), over a cable at
-100 Mbit/s. The project was hackathon, 359 files, 381 tests. Two runs each:
+100 Mbit/s. The project was a website made with Next.js, 359 files, 381 tests. Two runs each:
 
 | Work | Laptop | Desktop, called from the laptop |
 |---|---|---|
@@ -139,19 +139,50 @@ It also showed what two copies on one PC had not:
   counters of Windows. The load now comes from `GetSystemTimes`.
 - Programs could not ask Windows for the full path of a file, which it refuses to a
   process without the right to pass through closed folders. For Node there is
-  `scripts/real-paths.cjs`. **`next build` still fails on a silent PC**, because its part
-  written in Rust asks Windows directly. Giving the right back would open files of people
-  in folders that are only closed at the top.
+  `scripts/real-paths.cjs`. `next build` still failed, because its part written in Rust asks
+  Windows directly. Giving the right back would have opened files of people in folders
+  that were only closed at the top. Version 1.0 closes every file, see below.
 - After an update, Node and Git came only 5 minutes later.
 
 Earlier, with 0.6.0, a file of 18 MB arrived there, and a signal over the cable woke it up
 within 10 s.
 
+## Both real PCs at once, version 1.0
+
+Measured on 2026-12-29 and 30 with the same two PCs and cable, in a clone of the same
+project with 42 files of tests. Every round begins with a changed file.
+
+| Work | Laptop alone | With the desktop |
+|---|---|---|
+| `usync check`: types, lint, format and tests | 31.9 and 31.4 s | 22.8, 21.6, 20.1 and 18.9 s |
+| The same again after a minute, nothing changed | the same | 0.0 to 0.1 s, once 16.6 s |
+| The four one after another, with npm | 45 and 43 s | |
+| Typecheck and lint at once on the desktop | | 13.5 and 13.3 s |
+
+- Before the desktop is trusted, everything also runs here, which took 32 to 35 s.
+- The first installation of packages took about two minutes to four. It used to begin
+  again after every change of a file, so whoever was writing code never got any help.
+- **Running tests in parts was built, measured and removed.** `npm test` became 13 %
+  faster (17.3 instead of 19.9 s), and `usync check` slower, 22.4 instead of 20.9 s. Hence
+  tests that nobody has run ahead still take 19 to 23 s; the goal was 17.
+- A wrong type, a hook of React in a condition and a failing test were all found, with the
+  desktop and, for the test, also without it.
+- In a new session of Claude Code, `npm run typecheck` in its Bash tool came from the
+  desktop. Its PowerShell started the real npm.
+- **A restart without logging in:** the desktop was back 17 to 18 s after it left. A
+  command that waited for its turn was finished afterwards. One that had already begun
+  stays interrupted on purpose, because running it twice could do harm.
+- New versions were on the desktop within 8 s, five times.
+
+`next build` failed there with both Turbopack and webpack, because SWC asks Windows for
+full paths. With only the right to pass through folders and all other limits of the
+worker it takes 41 s on the laptop. See `lock.rs` for what protects files of people then.
+
 ## Still open
 
-- `next build` on a silent PC, a pulled cable, a restart without logging in, and waking up
-  as a silent PC.
-- Restarting and shutting down the other PC, and the firewall prompt.
+- A pulled cable, and falling asleep and waking up as a silent PC.
+- A night shift on the real silent PC, which needs a login for Claude Code there.
+- Shutting down the other PC, and the firewall prompt.
 - The shared clipboard after a locked PC is unlocked.
 
 Measurements of AI models and video conversion belong to version 0.6, which was

@@ -11,16 +11,21 @@ Joins two Windows PCs, also an older one, directly and without a cloud.
 - **The other PC works for you.** Builds, tests and other commands run there. You
   can turn this PC off meanwhile, and the changed files come back by themselves.
 
+- **One command for all checks.** `usync check` runs types, lint, format and tests of a
+  project on both PCs at once. While you work, the other PC does them ahead, so the
+  result is often there before you ask.
 - **It looks after your projects.** Ten minutes after your last change, the other PC
   runs the tests and the build, and shows what failed. It also keeps a backup of the
   project with its whole git history.
-- **A silent PC and night shifts (new, being tested).** A PC that nobody uses works
-  without anyone logged in, and Claude Code goes on there while yours is closed.
+- **A silent PC.** A PC that nobody uses works without anyone logged in.
+- **Night shifts (new).** Claude Code goes on there while your PC is closed.
 
 When the other PC is off, files and commands wait and go as soon as it is on.
 
-**Status: early development.** Tested so far only with two copies on a single PC,
-not yet on two separate machines. Keep a backup of files you cannot lose.
+**Status: new.** Tried since the end of December 2026 on one pair of real PCs, a laptop
+and an older desktop that works as a silent PC, and tested automatically with two copies
+on one PC. What has not been tried yet is listed at the end of the
+[measurements](docs/measurements.md). Keep a backup of files you cannot lose.
 
 **[Návod po slovensky](docs/navod-sk.md)**
 
@@ -92,13 +97,34 @@ PC, and connections allowed there.
     usync run --auto -- cargo test       # there only if this PC is busy
     usync run --get target/release/app.exe -- cargo build --release
     usync send photo.jpg D:\music
+    usync check                          # all checks of this project, on both PCs
     usync status
 
 `run` ends the command when you press Ctrl+C; one started in the window goes on.
 `--auto` uses the other PC when the processor here is over 60 % busy, or less than
 2 GB of memory is free, and the other PC is better off.
 
-For Claude Code or another coding agent, add this to the `CLAUDE.md` of a project:
+### Checks on both PCs
+
+`usync check` takes the checks from `package.json` that it knows (`tsc`, ESLint,
+Prettier, Vitest and similar), or what is chosen for the big check. It shows the whole
+output of those that failed and ends with 1 if any did. The first time the other PC
+installs the packages, and everything runs here meanwhile.
+
+The other PC is trusted with a check only after both have said the same twice, and they
+are compared again from time to time. Tests that fail there never count, because a
+slower PC may only have run out of time. A check that changes files stays here.
+
+### Claude Code
+
+`usync claude on` connects Claude Code with the other PC. In new sessions its `npm` and
+`npx` checks in the Bash tool use results from there, and it knows `usync check` and how
+to hand work over. This adds one entry to `settings.json` of Claude Code and one skill,
+and `usync claude off` takes both back. In PowerShell it starts the real npm. While the
+connection is on, PowerShell commands of Claude Code do not get variables that other
+`SessionStart` hooks have set.
+
+For another coding agent, add this to the instructions of a project:
 
     Run heavy commands (builds, test suites) through the helper PC:
     C:\usync\usync.exe run --auto -- <command>

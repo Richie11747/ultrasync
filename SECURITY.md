@@ -30,8 +30,15 @@ UltraSync, or other devices at home. Limits that you should know:
 - Windows sends pings and opens shared folders itself, so a rule cannot tell who asks.
   While a PC is silent, **nobody** on it can ping devices at home or open their shared
   folders.
-- The limits hold as long as Windows and its firewall do. They were tried on one PC so
-  far, see [measurements](docs/measurements.md).
+- Commands may pass through closed folders, because `next build` and other programs
+  need that. They get this right only while **every single file** of people on that PC
+  refuses them, not only the folders above. UltraSync checks that at each start, once a
+  day, and for new disks and folders within a minute. A new disk takes the right away
+  at once. Two things stay open until the next check: a file that is moved from a folder
+  of Windows or programs, which keeps its old permissions, and a file or folder that
+  someone shares with everyone, because Windows puts that before what we refuse.
+- The limits hold as long as Windows and its firewall do. They are tried with a harmful
+  command on a real installation, see [measurements](docs/measurements.md).
 
 The **big check** sends a project to the other PC by itself after changes, and its
 backup contains the whole git history. Files that look like passwords stay here, unless

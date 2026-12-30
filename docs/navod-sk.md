@@ -77,8 +77,8 @@ Zobudí sa spolu s hlavným PC a po 10 minútach bez práce zaspí. Ak sa nezobu
 v jeho BIOS-e *Wake on LAN*. Príkazy na ňom nevidia súbory ľudí ani domácu sieť, iba
 kópiu projektu a internet. Prijaté súbory sú v `C:\ProgramData\UltraSync\files`.
 
-Testy, lint aj kontrola typov na ňom idú. `next build` zatiaľ nie, ten spúšťaj na
-hlavnom PC.
+Testy, lint, kontrola typov aj `next build` na ňom idú. Na build si pomocník najprv
+zamkne pred príkazmi každý jeden súbor ľudí, čo po prvom zapnutí chvíľu trvá.
 
 Späť na bežný PC: otvor na ňom UltraSync → **Urobiť z neho bežný PC**. Prijaté súbory
 ostanú.
@@ -122,16 +122,27 @@ druhý PC. Na tichom pomocníkovi je v `C:\ProgramData\UltraSync\files`. Obnova:
 
 Rozrobené zmeny sú potom vo vetve `origin/usync-backup/unfinished`.
 
+## Všetky kontroly jedným príkazom
+
+Stiahni do `C:\usync` aj `usync.exe` a v priečinku projektu spusti:
+
+    C:\usync\usync.exe check
+
+Typy, lint, formát a testy sa rozdelia medzi oba PC. Na konci uvidíš, čo zlyhalo a
+prečo. Prvýkrát si druhý PC inštaluje balíčky a zatiaľ všetko beží tu. Druhému PC sa
+verí, až keď oba dvakrát povedali to isté.
+
+Kým pracuješ, druhý PC robí kontroly dopredu. Keď sa potom opýtaš, výsledok je často
+hotový hneď.
+
 ## Claude Code
 
-Stiahni do `C:\usync` aj `usync.exe` a do súboru `CLAUDE.md` v projekte pridaj:
+Spusti raz `C:\usync\usync.exe claude on` a otvor novú reláciu. Claude potom sám
+použije `usync check` a kontroly cez `npm` a `npx` mu prídu z toho PC, ktorý ich má
+skôr. Limit Claude to nečerpá. Príkaz
+`claude off` všetko vráti.
 
-    Run heavy commands (builds, test suites) through the helper PC:
-    C:\usync\usync.exe run --auto -- <command>
-    Files in .gitignore are not copied there. Bring back ignored results with
-    --get <path>.
-
-Druhý PC sa použije, len keď je tento vyťažený.
+Funguje to v nástroji Bash. V PowerShelli sa spustí obyčajný npm.
 
 ## Keď niečo nejde
 

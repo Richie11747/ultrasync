@@ -82,6 +82,12 @@ Windows services do the work, each under an account of its own:
 - **The owner brings everything**: Node, Git and Claude Code from its own disk, and new
   versions of UltraSync signed with the key from pairing. A new version has two minutes
   to reach the owner, or the old one comes back.
+- **Every file of people is closed to commands**, not only the folders above them, in
+  `lock.rs`. Programs such as Turbopack ask Windows for the full path of their files,
+  which needs the right to pass through folders, and with it a closed folder no longer
+  protects what is in it. The manager closes everything, looks a second time, and only
+  then leaves a mark that the worker reads at its start. Without the mark the worker
+  gives up this right too. Removing UltraSync removes these entries again.
 - **It sleeps when nobody needs it.** An open connection or running work keeps it awake.
 
 ## A night shift
@@ -90,6 +96,21 @@ A session of Claude Code is one file, so it can go on elsewhere. The project tra
 a git bundle made with a temporary index, which changes nothing in the project. The
 result comes back as a bundle too and becomes a new branch `usync/...`. The original
 session stays as it was, because the other PC works on a fork of it.
+
+## Checks done ahead
+
+- **Only commands that UltraSync knows** to look at files and say the same everywhere,
+  see `checks.rs`. Two seconds after the last change the other PC runs those that were
+  asked for before.
+- **The answer belongs to exact files**, by the same hashes as sending the project. A
+  change ends what runs there, but not the installation of packages.
+- **All checks of a project go as one command with steps.** Those that mostly use one
+  processor run at the same time, at most half as many as there are threads and only
+  with enough free memory. Each result comes back as soon as it is there.
+- **Trust is earned.** Both PCs have to say the same twice, and after ten answers they
+  are compared again. Three differences, or a changed file, and the check stays here.
+- **Tests run whole.** Giving each PC a part of them gained 13 %, too little for the
+  complexity.
 
 ## Projects that are looked after
 
