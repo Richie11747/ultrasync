@@ -188,6 +188,46 @@ received files of UltraSync still refused them.
 The whole trial of the silent PC on the laptop took 552 s and found nothing wrong. No
 command could read, change or open a closed file, and Windows was as before afterwards.
 
+## What people really wait for, version 1.1
+
+Real work with Claude Code showed where the time goes. **About three of four typechecks
+begin in the same command that has just changed a file.** Work done ahead cannot help
+there, because there is no time before it. Hardly any command ran in PowerShell, so
+sharing checks from there was not worth building.
+
+So the first test is: change a file, and then types, lint and tests one after another in
+the same command. Every round changes the file again.
+
+| | Rounds | Time |
+|---|---|---|
+| Laptop alone | 1 (another one, the first after a pause, took 91.2 s) | 45.2 s |
+| Version 1.0, once trusted | 4 | 38.3 to 40.5 s |
+| Version 1.1, once trusted | 9 | 28.6 to 31.2 s |
+
+- Lint is quicker because it begins there together with the types (7.7 s and before 10.8 s).
+  The types alone gain nothing: 6.3 s, and 5.2 s before.
+- The tests take 16.6 instead of 22 s, because each PC runs one half. Halves had been
+  removed from 1.0, where they gained only 13 % and slowed `usync check` down. There the
+  tests still run whole.
+- Every tenth round is slower, 36.4 s, because both PCs are compared again.
+
+**Browser tests**, 87 tests in 15 files with Playwright and `next dev`:
+
+| | Time |
+|---|---|
+| Laptop alone | 516 and 558 s |
+| Desktop, only the tests | 443 s (laptop 495 s) |
+| `usync check --browser`, division kept | 268 and 265 s |
+
+- Before this, they never ended there: `taskkill` of Windows needs a service that commands
+  on a silent PC may not use, so Playwright waited for ever for the end of its server.
+- These tests depend on each other. The first idea, to balance the files again after
+  every run and learn from failures, needed 619 s and then 1000 s, and **said once that
+  something was wrong when nothing was**. Now a division that was fine is kept, and a new
+  one is wrong only if the same files also fail together with all files before them.
+- Here the first division was already a good one. A project with less luck pays with one
+  or two runs that are longer than on one PC.
+
 ## Still open
 
 - A pulled cable, and falling asleep and waking up as a silent PC.
