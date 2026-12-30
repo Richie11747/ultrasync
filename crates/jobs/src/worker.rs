@@ -126,6 +126,8 @@ impl Running {
                 }
             };
             c.envs(token.map(|t| (crate::claude::TOKEN, t))).envs(programs);
+            // It is already here because of another PC, and must not be sent on.
+            c.env(crate::OFF, "1");
             c.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
             c.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | usync_core::job::no_window());
             c.spawn().context("starting the command")?

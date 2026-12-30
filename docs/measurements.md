@@ -173,7 +173,9 @@ project with 42 files of tests. Every round begins with a changed file.
 - **A restart without logging in:** the desktop was back 17 to 18 s after it left. A
   command that waited for its turn was finished afterwards. One that had already begun
   stays interrupted on purpose, because running it twice could do harm.
-- New versions were on the desktop within 8 s, six times.
+- New versions were on the desktop within 8 s, seven times.
+- A command for a project in which the desktop does checks ahead begins there after 0.9 to
+  2.4 s. Before that was repaired, it was refused.
 - After ten answers that nobody has compared, this PC runs a check once more itself. Such
   a round took 26 to 28 s, and 58 s right after a new version.
 

@@ -20,8 +20,7 @@ use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 /// Longer than any check that someone waits for.
 pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
 const MAX_OUTPUT: usize = 1 << 20;
-/// With this variable everything runs here.
-pub const OFF: &str = "USYNC_OFF";
+pub use usync_jobs::OFF;
 
 /// The program for which this one stands in.
 pub fn program() -> Option<&'static str> {

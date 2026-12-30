@@ -21,6 +21,9 @@ use usync_core::{
 };
 use usync_net::frame;
 
+/// With this variable, checks do not ask another PC.
+pub const OFF: &str = "USYNC_OFF";
+
 /// A connection to the one who wants something, over the network or a pipe.
 pub trait Wire: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Wire for T {}

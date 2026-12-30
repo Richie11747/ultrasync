@@ -279,7 +279,7 @@ pub fn main(window: bool) -> Result<()> {
         Command::Run { auto, dir, get, command } => {
             usync_core::job::end_children_with_us()?;
             let line = command_line(&command);
-            let code = tokio::runtime::Runtime::new()?.block_on(run_command(&home, auto, &dir, &get, &line))?;
+            let code = tokio::runtime::Runtime::new()?.block_on(run_command(&home, auto, &std::path::absolute(dir)?, &get, &line))?;
             std::process::exit(code)
         }
     }

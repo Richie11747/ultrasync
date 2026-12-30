@@ -7,7 +7,7 @@ use std::{fs, path::Path, process::{Command, Output}, time::{Duration, Instant}}
 mod common;
 
 /// Stands in for programs from the internet. It fails if `broken-<name>` exists, and
-/// on the other PC also if `slow-there` does.
+/// on the other PC also if `slow-there` does. With `long-there` its tests take a minute.
 const TOOL: &str = r#"#!/usr/bin/env node
 const fs = require("fs"), name = __filename.includes("vitest") ? "vitest" : __filename.includes("eslint") ? "eslint" : "tsc";
 const there = process.cwd().includes("workspaces");
@@ -17,7 +17,7 @@ setTimeout(() => {
   if (name === "vitest") console.log(` Test Files  ${bad ? "1 failed | 3" : 4} passed (4)\n      Tests  8 passed (8)`);
   console.log(`${name} ${bad ? "is wrong" : "is fine"}, ${there ? "there" : "here"}`);
   process.exit(bad ? 1 : 0);
-}, name === "vitest" ? (bad ? 1000 : 3000) : 300);
+}, name === "vitest" ? (there && fs.existsSync("long-there") ? 60000 : bad ? 1000 : 3000) : 300);
 "#;
 
 fn text(o: &Output) -> String {
@@ -159,19 +159,22 @@ fn checks_run_on_both_pcs() {
     assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
 
     // Work ahead makes way at once for what someone wants, from the terminal and the window.
-    for i in 0..3 {
+    fs::write(p.join("long-there"), "").unwrap();
+    for i in 0..2 {
         fs::write(p.join("a.ts"), format!("busy {i}")).unwrap();
-        // The tests there take three seconds and begin about two after the last change.
-        std::thread::sleep(Duration::from_millis(3500 + i * 700));
+        std::thread::sleep(Duration::from_secs(9));
+        let begin = Instant::now();
         let out = Command::new(env!("CARGO_BIN_EXE_usync")).arg("--home").arg(laptop.home.path()).args(["run", "--", "echo mine"]).current_dir(&p).output().unwrap();
         assert!(out.status.success() && text(&out).contains("mine"), "{}", text(&out));
+        assert!(begin.elapsed() < Duration::from_secs(8), "{:?}", begin.elapsed());
         fs::write(p.join("a.ts"), format!("busy again {i}")).unwrap();
-        std::thread::sleep(Duration::from_millis(3500 + i * 700));
+        std::thread::sleep(Duration::from_secs(9));
         let id = laptop.ask(json!({ "do": "run", "dir": p, "command": "echo mine too" })).unwrap();
         let task = |s: &Value| s["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).cloned().unwrap_or_default();
         laptop.until("the task", |s| !task(s)["ended"].is_null());
         assert_eq!(task(&laptop.ask(json!({ "do": "state" })).unwrap())["code"], 0);
     }
+    fs::remove_file(p.join("long-there")).unwrap();
 
     // One that suddenly changes files is found among the others, which stay trusted.
     fs::write(p.join("writes"), "").unwrap();
