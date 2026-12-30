@@ -109,8 +109,20 @@ session stays as it was, because the other PC works on a fork of it.
   with enough free memory. Each result comes back as soon as it is there.
 - **Trust is earned.** Both PCs have to say the same twice, and after ten answers they
   are compared again. Three differences, or a changed file, and the check stays here.
-- **Tests run whole.** Giving each PC a part of them gained 13 %, too little for the
-  complexity.
+- **One question brings the next ones along.** Most checks begin in the same command that
+  has changed a file, so there is no time to do them ahead. But with the first check the
+  other PC gets all that usually follow it.
+- **Tests run where they are done first.** If the other PC has begun them and needs less
+  time than this one, its result is awaited. Otherwise each PC runs one half of the files
+  (`--shard` of Vitest). A half that fails there runs here again.
+- **Trust belongs to the program.** Other words for the same one, for example ESLint for
+  another folder, begin with the trust that it has earned in this project, and are
+  compared soon.
+- **Browser tests may depend on each other**, because files that run one after another
+  share what they change. A failure in a new division counts only after the file has
+  failed again with all files before it, and a division that was fine is kept, see
+  `browser.rs`. Balancing the times again after each run was tried, and tore something
+  else apart each time.
 
 ## Projects that are looked after
 

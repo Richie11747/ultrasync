@@ -7,6 +7,7 @@ pub mod job;
 pub mod lang;
 pub mod log;
 pub mod paths;
+pub mod program;
 pub mod protocol;
 pub mod secret;
 pub mod sysinfo;

@@ -132,6 +132,14 @@ Typy, lint, formát a testy sa rozdelia medzi oba PC. Na konci uvidíš, čo zly
 prečo. Prvýkrát si druhý PC inštaluje balíčky a zatiaľ všetko beží tu. Druhému PC sa
 verí, až keď oba dvakrát povedali to isté.
 
+Testy v prehliadači (Playwright) rozdelíš medzi oba PC takto:
+
+    C:\usync\usync.exe check --browser
+
+Prvé behy môžu trvať dlhšie, lebo UltraSync zisťuje, či súbory s testami na seba
+nadväzujú. Rozdelenie, v ktorom všetko prešlo, potom používa stále. Ak dve nevyjdú,
+testy nedelí a spustí ich všetky na druhom PC.
+
 Kým pracuješ, druhý PC robí kontroly dopredu. Keď sa potom opýtaš, výsledok je často
 hotový hneď.
 
@@ -141,6 +149,9 @@ Spusti raz `C:\usync\usync.exe claude on` a otvor novú reláciu. Claude potom s
 použije `usync check` a kontroly cez `npm` a `npx` mu prídu z toho PC, ktorý ich má
 skôr. Limit Claude to nečerpá. Príkaz
 `claude off` všetko vráti.
+
+S príkazom `claude guard` sa Claude navyše pred koncom práce dozvie, čo bolo predtým v
+poriadku a teraz nie je. Každú chybu dostane raz. Čaká na to najviac 15 sekúnd.
 
 Funguje to v nástroji Bash. V PowerShelli sa spustí obyčajný npm.
 

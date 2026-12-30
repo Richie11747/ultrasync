@@ -33,6 +33,7 @@ use usync_service::{install, Place};
 pub use ahead::{Plan, Said, Unit, Want};
 pub use claude_code::{STAND_INS, STAND_INS_NOTE};
 pub use server::App;
+pub use tasks::plain;
 
 pub struct Options {
     /// Start only the icon next to the clock.

@@ -12,6 +12,7 @@ work in the Bash tool:
 | Command | What it does |
 |---|---|
 | `usync check` | runs types, lint, format and tests of this project on both PCs at once |
+| `usync check --browser` | runs all browser tests (Playwright) on both PCs, some files on each |
 | `usync tasks` | what the other PC is doing, and what it has finished |
 | `usync handoff "what is left to do"` | hands over **this session** with the project as it is now |
 | `usync handoff --until 6:30 "…"` | the same, and at that time whatever is done comes back |
@@ -48,6 +49,10 @@ with 1 if any did. It is faster than running them one after another.
 The other PC does them ahead after every change, and you get the answer from
 whichever PC has it first. A line starting with `usync:` says when it
 came from there. This works only in the Bash tool: PowerShell starts the real npm.
+
+Run all browser tests with `usync check --browser` instead of `npx playwright test`, and in
+the background, because they take minutes. A few files of them are quicker without it, and
+`usync run -- npx playwright test e2e/login.spec.ts` keeps this PC free.
 
 The other PC is trusted with a check only after both have said the same twice, and
 tests that fail there are run here again. If a result looks wrong anyway, run it here

@@ -91,6 +91,11 @@ impl Local {
         Ok(Self { child, _group: group, pieces, readers, begin: Instant::now() })
     }
 
+    /// Whether it has ended by itself.
+    pub fn ended(&mut self) -> Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+
     pub fn end(&mut self) -> Result<i32> {
         let code = self.child.wait()?.code().unwrap_or(1);
         self.readers.drain(..).for_each(|r| drop(r.join()));
@@ -123,7 +128,7 @@ pub fn run(program: &str) -> Result<i32> {
     // We are in the folder `bin` of the home.
     let home = std::env::current_exe()?.parent().and_then(|p| p.parent()).map(Into::into);
     let home = Home::open(home)?;
-    let line = crate::command_line(&[vec![program.to_string()], checks::usual(program, text)].concat());
+    let line = crate::command_line(&[vec![program.to_string()], checks::usual(program, text.clone())].concat());
     let ask = |what: &str, more: Value, patience| {
         let mut request = json!({ "do": what, "dir": dir, "line": line });
         request.as_object_mut()?.extend(more.as_object().cloned()?);
@@ -144,8 +149,45 @@ pub fn run(program: &str) -> Result<i32> {
         return Ok(from_there(&answer["said"], true));
     }
     let way = answer["run"].as_str().unwrap_or("here");
+    if way == "halves" {
+        // They are the same words with one more, so nothing else changes.
+        let part = |n: u32| {
+            let mut c = Command::new(&real);
+            c.args(&words).args(&checks::half(program, &text, n)[text.len()..]);
+            c
+        };
+        let mut local = Local::start(part(1), true)?;
+        let other = json!({ "key": key, "line": checks::half_of_line(&line, 2) });
+        let (code, there) = std::thread::scope(|s| {
+            let there = s.spawn(|| ask("check_wait", other, PATIENCE));
+            (local.end(), there.join().expect("a thread has failed"))
+        });
+        let mut code = code?;
+        let output = |said: Option<&Value>| said.and_then(|s| s["output"].as_str()).unwrap_or_default().to_string();
+        let first = output(local.said(code).as_ref());
+        let second = output(match there {
+            Some(said) => {
+                show(false, output(Some(&said)).as_bytes());
+                done(None, false);
+                Some(said)
+            }
+            None => {
+                eprintln!("usync: the other PC has no good result for its half, running it here");
+                let mut local = Local::start(part(2), true)?;
+                let last = local.end()?;
+                code = if code == 0 { last } else { code };
+                local.said(last)
+            }
+        }.as_ref());
+        // Whoever reads only the end wants to know about all of them.
+        if let Some(sum) = checks::sum([&first, &second]) {
+            println!("\nusync: the tests ran in two halves, together:\n{sum}");
+        }
+        return Ok(code);
+    }
     if way == "there" {
-        if let Some(said) = ask("check_wait", json!({ "key": key }), PATIENCE) {
+        let patience = answer["patience"].as_u64().map_or(PATIENCE, Duration::from_millis);
+        if let Some(said) = ask("check_wait", json!({ "key": key }), patience) {
             return Ok(from_there(&said, false));
         }
         eprintln!("usync: the other PC has not finished, running here");

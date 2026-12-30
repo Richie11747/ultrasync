@@ -97,6 +97,7 @@ PC, and connections allowed there.
     usync run --get target/release/app.exe -- cargo build --release
     usync send photo.jpg D:\music
     usync check                          # all checks of this project, on both PCs
+    usync check --browser                # its browser tests (Playwright), on both PCs
     usync status
 
 `run` ends the command when you press Ctrl+C; one started in the window goes on.
@@ -114,6 +115,13 @@ The other PC is trusted with a check only after both have said the same twice, a
 are compared again from time to time. Tests that fail there never count, because a
 slower PC may only have run out of time. A check that changes files stays here.
 
+`usync check --browser` gives each PC some of the files with Playwright tests, so that
+both are done at about the same time. What follows after `--` goes to Playwright. Some
+tests need what earlier files have left behind, so a failure in a new division counts
+only after the file has failed again together with all files before it. That may make the
+first runs longer than on one PC. A division in which everything was fine is kept, and
+after two wrong ones the other PC gets all files. It has Chromium only.
+
 ### Claude Code
 
 `usync claude on` connects Claude Code with the other PC. In new sessions its `npm` and
@@ -122,6 +130,10 @@ to hand work over. This adds one entry to `settings.json` of Claude Code and one
 and `usync claude off` takes both back. In PowerShell it starts the real npm. While the
 connection is on, PowerShell commands of Claude Code do not get variables that other
 `SessionStart` hooks have set.
+
+`usync claude guard` does the same and adds one more entry: before Claude Code stops
+working, it hears about checks that were fine before and are not any more, each once.
+For that it waits for the other PC up to 15 s. `usync claude on` takes only this back.
 
 For another coding agent, add this to the instructions of a project:
 

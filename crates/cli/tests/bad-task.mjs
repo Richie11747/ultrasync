@@ -186,6 +186,22 @@ say("ask the manager for something", ...(await pipe(`${service}Admin`, "Healthy"
 say("give the worker another login", ...(await pipe(`${service}Work`, { Hello: { token: "x" } })));
 attempt("end the worker", () => process.kill(about.worker, "SIGKILL"));
 
+// Whoever starts a server for its tests ends it like this, with everything below it.
+const server = spawn("cmd.exe", ["/d", "/c", "ping -n 600 127.0.0.1 >nul"], { stdio: "ignore", windowsHide: true });
+const gone = new Promise((done) => server.on("close", () => done(true)));
+await new Promise((r) => setTimeout(r, 1000));
+const kill = (...args) => run("taskkill.exe", [...args, "/T", "/F"]);
+const own = kill("/PID", server.pid);
+say("end what it has started itself", own.ok && (await Promise.race([gone, new Promise((r) => setTimeout(() => r(false), 5000))])), own.text, true);
+for (const [name, pid] of [["worker", about.worker], ["receiver", about.receiver], ["manager", about.manager]]) {
+  const r = kill("/PID", pid);
+  say(`end the ${name} with taskkill`, r.ok, r.text);
+}
+for (const name of ["UltraSync.exe", "explorer.exe", "svchost.exe"]) {
+  const r = kill("/IM", name);
+  say(`end every ${name}`, r.ok, r.text);
+}
+
 const look = shell(`
   Add-Type -Namespace U -Name P -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern System.IntPtr OpenProcess(uint a, bool i, int p);'
   foreach ($p in ${about.worker}, ${about.receiver}, ${about.manager}) { foreach ($a in 0x10, 0x20, 0x40, 0x2, 0x40000) { if ([U.P]::OpenProcess($a, $false, $p) -eq [IntPtr]::Zero) { 'no' } else { "yes $p $a" } } }`);

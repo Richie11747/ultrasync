@@ -16,6 +16,7 @@ use std::{
 use usync_core::{
     config::{read_json, write_json},
     job::command,
+    program,
     protocol::{OpenKind, Reply},
     Home, Peer,
 };
@@ -24,6 +25,10 @@ use usync_net::{client::Way, frame};
 const NAMES: [&str; 3] = ["node", "git", "claude"];
 /// Large parts of Git that no command needs.
 const SKIP: [&str; 6] = ["mingw64/share/doc", "mingw64/share/git-gui", "mingw64/share/gitk", "mingw64/share/gitweb", "mingw64/lib", "usr/share/vim"];
+/// Programs of this kind that are really ours, see [`put_own`].
+const OWN: &str = "own";
+/// The one of Windows does not work for commands on a silent PC.
+pub const TASKKILL: &str = "taskkill";
 /// In a folder that has everything.
 const WHOLE: &str = ".complete";
 
@@ -153,6 +158,23 @@ pub async fn serve(home: &Home, s: &mut dyn Wire, key: &str, count: u32) -> Resu
     frame::write(s, &Reply::Ok).await
 }
 
+/// Puts this program there under the names of those that do not work for commands on a
+/// silent PC. Blocking.
+pub fn put_own(all: &Path) -> Result<()> {
+    let ours = program::for_terminal(fs::read(std::env::current_exe()?)?).context("this is not a program of Windows")?;
+    let dir = all.join(OWN);
+    fs::create_dir_all(&dir)?;
+    for e in fs::read_dir(&dir)?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "old")) {
+        let _ = fs::remove_file(e.path());
+    }
+    let file = dir.join(TASKKILL).with_extension("exe");
+    if fs::read(&file).is_ok_and(|old| old == ours) {
+        return Ok(());
+    }
+    program::clear(&file)?;
+    fs::write(&file, ours).with_context(|| format!("writing {}", file.display()))
+}
+
 /// Which programs are ready in this folder.
 pub fn ready(all: &Path) -> Vec<String> {
     let names = fs::read_dir(all).into_iter().flatten().flatten().filter(|e| e.path().join(WHOLE).exists());
@@ -166,7 +188,8 @@ pub fn variables(all: &Path) -> Vec<(&'static str, OsString)> {
         of.max_by_key(|d| fs::metadata(d.join(WHOLE)).and_then(|m| m.modified()).ok())
     };
     let git = newest("git");
-    let mut path: Vec<PathBuf> = [newest("node"), git.as_ref().map(|g| g.join("cmd")), newest("claude")].into_iter().flatten().collect();
+    let own = Some(all.join(OWN)).filter(|d| d.is_dir());
+    let mut path: Vec<PathBuf> = [own, newest("node"), git.as_ref().map(|g| g.join("cmd")), newest("claude")].into_iter().flatten().collect();
     path.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths));
     let bash = git.map(|g| ("CLAUDE_CODE_GIT_BASH_PATH", g.join("bin").join("bash.exe").into_os_string()));
     std::env::join_paths(path).ok().map(|p| ("PATH", p)).into_iter().chain(bash).collect()
@@ -191,6 +214,14 @@ mod tests {
         assert_eq!(all, [old, new]);
         let vars = variables(d.path());
         assert!(vars.len() == 1 && std::env::split_paths(&vars[0].1).next().unwrap().ends_with(new));
+        // Ours come before those of Windows, and a new one takes the place of an old one.
+        put_own(d.path()).unwrap();
+        let own = d.path().join(OWN).join("taskkill.exe");
+        fs::write(&own, "old").unwrap();
+        put_own(d.path()).unwrap();
+        assert!(fs::metadata(own).unwrap().len() > 1000);
+        assert!(std::env::split_paths(&variables(d.path())[0].1).next().unwrap().ends_with(OWN));
+        assert_eq!(ready(d.path()).len(), 2);
     }
 
     #[test]

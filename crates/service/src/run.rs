@@ -163,6 +163,12 @@ async fn receiver(place: &Place) -> Result<()> {
     let home = Home::open(Some(place.home()?))?;
     let hub = Hub::new(home.clone())?;
     hub.start()?;
+    let tools = place.tools()?;
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = usync_jobs::tools::put_own(&tools) {
+            eprintln!("programs for commands: {e:#}");
+        }
+    });
     let (h, files) = (hub.clone(), place.files()?);
     tokio::spawn(async move { take_offers(&h, &files).await });
     tokio::spawn(report(hub.clone()));

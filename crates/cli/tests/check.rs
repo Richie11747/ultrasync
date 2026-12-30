@@ -2,22 +2,25 @@
 //! `usync check`.
 use common::Pc;
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::{Command, Output}, time::{Duration, Instant}};
+use std::{fs, io::Write, path::Path, process::{Command, Output, Stdio}, time::{Duration, Instant}};
 
 mod common;
 
 /// Stands in for programs from the internet. It fails if `broken-<name>` exists, and
 /// on the other PC also if `slow-there` does. With `long-there` its tests take a minute.
+/// With `many` there are enough tests for two PCs, and the second half has the mistake.
 const TOOL: &str = r#"#!/usr/bin/env node
 const fs = require("fs"), name = __filename.includes("vitest") ? "vitest" : __filename.includes("eslint") ? "eslint" : "tsc";
 const there = process.cwd().includes("workspaces");
-const bad = fs.existsSync("broken-" + name) || (name === "vitest" && there && fs.existsSync("slow-there"));
+const many = fs.existsSync("many"), half = process.argv.find((a) => a.startsWith("--shard="));
+const bad = (fs.existsSync("broken-" + name) && !half?.includes("1/2")) || (name === "vitest" && there && fs.existsSync("slow-there"));
 if (name === "eslint" && there && fs.existsSync("writes")) fs.writeFileSync("report.txt", String(Date.now()));
 setTimeout(() => {
-  if (name === "vitest") console.log(` Test Files  ${bad ? "1 failed | 3" : 4} passed (4)\n      Tests  8 passed (8)`);
+  const files = many && !half ? 8 : 4;
+  if (name === "vitest") console.log(` Test Files  ${bad ? `1 failed | ${files - 1}` : files} passed (${files})\n      Tests  8 passed (8)`);
   console.log(`${name} ${bad ? "is wrong" : "is fine"}, ${there ? "there" : "here"}`);
   process.exit(bad ? 1 : 0);
-}, name === "vitest" ? (there && fs.existsSync("long-there") ? 60000 : bad ? 1000 : 3000) : 300);
+}, name === "vitest" ? (there && fs.existsSync("long-there") ? 60000 : many ? (half ? 3000 : 7000) : bad ? 1000 : 3000) : 300);
 "#;
 
 fn text(o: &Output) -> String {
@@ -157,6 +160,63 @@ fn checks_run_on_both_pcs() {
     let (code, said) = npm(&["run", "test"]);
     assert!(code == Some(0) && said.contains("exactly these files ahead"), "{said}");
     assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
+
+    // Whoever changes files and tests them at once leaves no time for that, so each PC
+    // takes a half. What fails there runs here again.
+    laptop.ask(json!({ "do": "checks_forget" })).unwrap();
+    fs::write(p.join("many"), "").unwrap();
+    for i in 1..=2u32 {
+        fs::write(p.join("a.ts"), format!("many {i}")).unwrap();
+        npm(&["run", "test"]);
+        until("a comparison of many", || known(&laptop, "npm run test")["same"].as_u64() >= Some(i.into()));
+    }
+    let halves = |change: &str| {
+        fs::write(p.join("a.ts"), change).unwrap();
+        let begin = Instant::now();
+        let (code, said) = npm(&["test"]);
+        assert!(said.contains("in two halves"), "{said}");
+        (code, said, begin.elapsed())
+    };
+    let (code, said, time) = halves("halves");
+    assert!(code == Some(0) && said.contains("is fine, here") && said.contains("is fine, there") && said.contains(" Test Files  8 passed (8)\n      Tests  16 passed (16)"), "{said}");
+    assert!(time < Duration::from_millis(6500), "{time:?}");
+    fs::write(p.join("slow-there"), "").unwrap();
+    let (code, said, _) = halves("a good half fails there");
+    assert!(code == Some(0) && !said.contains("there\n") && said.contains("running it here"), "{said}");
+    fs::remove_file(p.join("slow-there")).unwrap();
+    fs::write(p.join("broken-vitest"), "").unwrap();
+    let (code, said, _) = halves("a half is wrong");
+    assert!(code == Some(1) && said.contains(" Test Files  7 passed | 1 failed (8)"), "{said}");
+    fs::remove_file(p.join("broken-vitest")).unwrap();
+    fs::remove_file(p.join("many")).unwrap();
+    assert!(!known(&laptop, "npm run test").is_null());
+    let lines = |s: Value| s["checks"].as_array().unwrap().iter().map(|k| k["line"].to_string()).collect::<Vec<_>>().join(" ");
+    assert!(!lines(laptop.ask(json!({ "do": "state" })).unwrap()).contains("shard"), "a half is not a check of its own");
+
+    // Before Claude Code stops, it hears once about what was fine before.
+    let news = |more: Value| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_usync"));
+        let mut c = c.arg("--home").arg(laptop.home.path()).arg("news").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input = json!({ "cwd": p.join("tools"), "hook_event_name": "Stop" });
+        input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        c.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for i in 1..=2u32 {
+        fs::write(p.join("a.ts"), format!("news {i}")).unwrap();
+        npm(&["run", "typecheck"]);
+        until("a comparison of types", || known(&laptop, "npm run typecheck")["same"].as_u64() >= Some(i.into()));
+    }
+    assert_eq!(news(json!({})), "", "everything is fine");
+    fs::write(p.join("broken-tsc"), "").unwrap();
+    assert_eq!(news(json!({ "stop_hook_active": true })), "");
+    let said: Value = serde_json::from_str(&news(json!({}))).unwrap();
+    assert!(said["decision"] == "block" && said["reason"].as_str().unwrap().contains("tsc is wrong"), "{said}");
+    assert_eq!(news(json!({})), "", "only once");
+    fs::remove_file(p.join("broken-tsc")).unwrap();
+    assert_eq!(news(json!({ "cwd": dir })), "", "not a project");
 
     // Work ahead makes way at once for what someone wants, from the terminal and the window.
     fs::write(p.join("long-there"), "").unwrap();

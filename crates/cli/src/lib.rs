@@ -1,7 +1,9 @@
 //! The command line. `UltraSync.exe` and `usync.exe` are the same program; the
 //! first one opens a window, the second one belongs to a terminal.
+mod browser;
 mod check;
 mod stand_in;
+mod taskkill;
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -55,8 +57,14 @@ enum Command {
     /// Run all checks of this project on both PCs at once.
     ///
     /// Types, lint, format and tests, or what is chosen for the project in the
-    /// window. Shows what failed, and ends with 1 if anything did.
+    /// window. Shows what failed, and ends with 1 if anything did. With --browser it
+    /// runs the browser tests (Playwright) instead, some files on each PC.
     Check {
+        /// The browser tests. What follows after -- goes to Playwright.
+        #[arg(long)]
+        browser: bool,
+        #[arg(last = true, requires = "browser")]
+        words: Vec<String>,
         /// Project folder, instead of the current one.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -103,11 +111,15 @@ enum Command {
     /// Let Claude Code on this PC use checks of the other one, or stop it.
     ///
     /// Adds one entry to the settings of Claude Code and one skill, and takes both
-    /// back. New sessions use it.
+    /// back. With `guard` there is a second entry: before Claude Code stops working, it
+    /// hears about checks that were fine before and are not any more. New sessions use it.
     Claude {
-        #[arg(value_parser = ["on", "off"])]
+        #[arg(value_parser = ["on", "guard", "off"])]
         to: String,
     },
+    /// Claude Code asks this before it stops working.
+    #[command(hide = true)]
+    News,
     /// Show the other PC and its free memory.
     Status,
     /// Let the other PC sleep, restart, shut down or wake up.
@@ -184,6 +196,10 @@ fn own_console() -> bool {
 
 /// `window` tells whether this program has no console of its own.
 pub fn main(window: bool) -> Result<()> {
+    let name = std::env::current_exe()?.file_stem().unwrap_or_default().to_ascii_lowercase();
+    if name == usync_jobs::tools::TASKKILL {
+        std::process::exit(taskkill::run(&std::env::args_os().skip(1).collect::<Vec<_>>()));
+    }
     if let Some(program) = stand_in::program() {
         std::process::exit(stand_in::run(program)?);
     }
@@ -227,8 +243,18 @@ pub fn main(window: bool) -> Result<()> {
         }
         Command::Claude { to } => {
             usync_app::ensure_running(&home)?;
-            usync_app::ask_running(&home, &json!({ "do": "set_claude", "on": to == "on" }), std::time::Duration::from_secs(60)).context("UltraSync does not answer")??;
-            println!("{}", if to == "on" { "New sessions of Claude Code use the other PC for checks." } else { "Claude Code is as it was before." });
+            usync_app::ask_running(&home, &json!({ "do": "set_claude", "on": to != "off", "guard": to == "guard" }), std::time::Duration::from_secs(60)).context("UltraSync does not answer")??;
+            println!("{}", match to.as_str() {
+                "on" => "New sessions of Claude Code use the other PC for checks.",
+                "guard" => "New sessions of Claude Code use the other PC for checks, and hear about new mistakes before they stop working.",
+                _ => "Claude Code is as it was before.",
+            });
+            Ok(())
+        }
+        Command::News => {
+            if let Some(text) = news(&home) {
+                println!("{}", json!({ "decision": "block", "reason": text }));
+            }
             Ok(())
         }
         Command::Tasks => {
@@ -272,9 +298,11 @@ pub fn main(window: bool) -> Result<()> {
             Ok(())
         }
         Command::Status => tokio::runtime::Runtime::new()?.block_on(status(&home)),
-        Command::Check { dir } => {
+        Command::Check { dir, browser, words } => {
             usync_core::job::end_children_with_us()?;
-            std::process::exit(i32::from(!check::run(&home, &std::path::absolute(dir)?)?))
+            let dir = std::path::absolute(dir)?;
+            let fine = if browser { browser::run(&home, &dir, &words)? } else { check::run(&home, &dir)? };
+            std::process::exit(i32::from(!fine))
         }
         Command::Run { auto, dir, get, command } => {
             usync_core::job::end_children_with_us()?;
@@ -342,6 +370,19 @@ impl Screen for Terminal<'_> {
             Note::Received(n) => eprintln!("usync: {n} changed files received"),
         }
     }
+}
+
+/// What Claude Code should know before it stops working. Whatever goes wrong here must
+/// not keep it from that.
+fn news(home: &Home) -> Option<String> {
+    let input: Value = serde_json::from_reader(std::io::stdin()).ok()?;
+    // It goes on only because of us, or of someone else.
+    if input["stop_hook_active"] == true {
+        return None;
+    }
+    let request = json!({ "do": "check_news", "dir": input["cwd"].as_str()? });
+    let answer = usync_app::ask_running(home, &request, std::time::Duration::from_secs(20))?.ok()?;
+    Some(format!("UltraSync has checked these files on the other PC.\n\n{}\n\nIf this comes from your changes, repair it before you stop. If not, only mention it in a sentence. You will not hear about it again.", answer.as_str()?))
 }
 
 async fn run_command(home: &Home, auto: bool, dir: &Path, get: &[String], line: &str) -> Result<i32> {

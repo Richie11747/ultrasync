@@ -5,7 +5,7 @@ use crate::{
     ahead::{Ahead, Said, Want},
     care::Care,
     checks,
-    claude_code, doctor,
+    claude_code::{self, Connect}, doctor,
     review::{Choice, Review},
     tasks::Tasks,
     tools::{self, Shortcut},
@@ -251,9 +251,10 @@ impl App {
                 }
             }
             SetWake { on } => return set(&|c| c.wake = on),
-            SetClaude { on } => {
+            SetClaude { on, guard } => {
+                let to = if !on { Connect::Off } else if guard { Connect::Guard } else { Connect::On };
                 let home = hub.home.clone();
-                tokio::task::spawn_blocking(move || claude_code::connect(&home, on)).await??;
+                tokio::task::spawn_blocking(move || claude_code::connect(&home, to)).await??;
             }
             Login { peer, token } => self.care.login(&self.peer(peer)?, &token).await?,
             PairStart => self.pairing.start(hub, self.firewall.load(Ordering::Relaxed)),
@@ -424,6 +425,7 @@ impl App {
                 return Ok(json!(self.ahead.plan(&dir, lines).await?));
             }
             CheckNow { dir, key, wants } => self.ahead.now(&dir, &key, wants)?,
+            CheckNews { dir } => return Ok(json!(self.ahead.news(&dir).await?)),
             CheckLeave { dir } => return Ok(json!(self.ahead.leave(&dir))),
             ChecksForget => self.ahead.forget(),
             ReviewAdd { dir } => self.review.add(&dir)?,
@@ -517,7 +519,7 @@ enum Action {
     /// Whether silent PCs wake up together with this one.
     SetWake { on: bool },
     /// Whether Claude Code here uses the other PC, see `claude_code`.
-    SetClaude { on: bool },
+    SetClaude { on: bool, #[serde(default)] guard: bool },
     /// The login for Claude Code on the other PC. Without a token it is taken away.
     Login { peer: Fingerprint, token: String },
     SetInbox { path: PathBuf },
@@ -563,6 +565,8 @@ enum Action {
     CheckNow { dir: PathBuf, key: String, wants: Vec<Want> },
     /// From `usync run`, when the other PC is busy with this project.
     CheckLeave { dir: PathBuf },
+    /// From Claude Code, when it wants to stop working in this folder.
+    CheckNews { dir: PathBuf },
     ChecksForget,
     /// Projects that the other PC looks after, see `review`.
     ReviewAdd { dir: PathBuf },

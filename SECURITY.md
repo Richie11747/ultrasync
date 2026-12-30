@@ -37,6 +37,8 @@ UltraSync, or other devices at home. Limits that you should know:
   at once. Two things stay open until the next check: a file that is moved from a folder
   of Windows or programs, which keeps its old permissions, and a file or folder that
   someone shares with everyone, because Windows puts that before what we refuse.
+- `taskkill` is ours there, because the one of Windows needs a service that commands may
+  not use. It has no rights of its own, so commands end only what belongs to them.
 - The limits hold as long as Windows and its firewall do. They are tried with a harmful
   command on a real installation, see [measurements](docs/measurements.md).
 

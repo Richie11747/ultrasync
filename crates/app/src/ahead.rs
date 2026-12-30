@@ -50,6 +50,15 @@ const MAX_OUTPUT: usize = 1 << 20;
 const BUSY: Duration = Duration::from_millis(500);
 /// Enough for another command to begin after we have left.
 const AWAY: Duration = Duration::from_secs(5);
+/// Fewer files with tests, or quicker ones, are not worth giving a half of them away.
+const MANY: u32 = 6;
+const LONG: u64 = 6000;
+/// Sending files, starting, and bringing an answer back.
+const WAY: u64 = 1200;
+/// Whoever wants to stop working waits for the other PC at most this long.
+const STOPPING: Duration = Duration::from_secs(15);
+/// So much of an output is told without being asked for.
+const TOLD: usize = 3000;
 /// Exit code for: the packages of this project are not there yet.
 const NO_PACKAGES: i32 = 97;
 
@@ -69,8 +78,14 @@ pub struct Known {
     dir: PathBuf,
     line: String,
     kind: Kind,
+    /// The program that does it, see [`checks::tool`].
+    tool: String,
+    /// Files with tests.
+    files: u32,
     /// It has run there and changed no files.
     clean: bool,
+    /// It found nothing the last time, or nobody knows yet that it finds something now.
+    fine: bool,
     /// So many times in a row both PCs said the same, and so many times not.
     same: u32,
     different: u32,
@@ -98,8 +113,10 @@ pub enum Where {
     Here,
     /// On both, and the first one counts.
     Both,
-    /// Only there, because this PC has no power to spare.
+    /// Only there, because this PC has no power to spare, or would need longer.
     There,
+    /// One half of the tests here, the other one there.
+    Halves,
 }
 
 impl Known {
@@ -117,6 +134,19 @@ impl Known {
         }
     }
 
+    /// How to get the result of tests soonest, if the other PC needs `left` milliseconds
+    /// more for all of them, and how long to wait for it at most.
+    fn quickest(&self, left: Option<u64>) -> (Where, Option<u64>) {
+        let halves = self.files >= MANY && self.here >= LONG;
+        // One half never takes only half as long.
+        let alone = if halves { self.here.max(self.there) * 7 / 10 } else { self.here };
+        match left {
+            Some(left) if left + WAY / 2 < alone => (Where::There, Some(left + self.here / 2)),
+            _ if halves => (Where::Halves, None),
+            _ => (Where::Here, None),
+        }
+    }
+
     /// Whether this answer of the other PC may be given to someone.
     fn counts(&self, said: &Said) -> bool {
         self.trusted() && (self.kind != Kind::Tests || said.code == 0)
@@ -125,6 +155,7 @@ impl Known {
     /// Both PCs have looked at the same files.
     fn compare(&mut self, here: &Said, there: &Said) {
         self.unseen = 0;
+        self.files = checks::files(&here.output);
         let same = match self.kind {
             Kind::Tests => {
                 let counts = checks::counts(&here.output);
@@ -153,6 +184,14 @@ pub struct Answer {
     pub run: Where,
     /// The other PC is already done.
     pub said: Option<Said>,
+    /// Milliseconds after which it is better not to wait any longer.
+    pub patience: Option<u64>,
+}
+
+impl Answer {
+    fn new(key: String, run: Where) -> Self {
+        Self { key, run, said: None, patience: None }
+    }
 }
 
 type Outcome = Option<Result<Said, String>>;
@@ -160,6 +199,8 @@ type Outcome = Option<Result<Said, String>>;
 /// One check on the other PC, which may still run.
 struct Attempt {
     result: watch::Receiver<Outcome>,
+    /// When it will probably be done, if it has begun.
+    due: Option<Instant>,
 }
 
 impl Attempt {
@@ -206,6 +247,8 @@ struct Project {
     broken: Option<String>,
     /// One of the commands changes files, and it is not known yet which one.
     alone: bool,
+    /// Both PCs have run the tests of these files together, so nobody needs them again.
+    halved: bool,
 }
 
 impl Project {
@@ -256,6 +299,11 @@ pub struct Unit {
     pub trusted: bool,
     /// The other PC is already done.
     pub said: Option<Said>,
+}
+
+/// Whether we have made this line ourselves, see [`checks::half`].
+fn is_half(line: &str) -> bool {
+    line.contains("--shard=")
 }
 
 pub struct Ahead {
@@ -325,7 +373,10 @@ impl Screen for Batch<'_> {
                     let said = Said { code: e.code, output: checks::moved(output, place.trim(), &self.dir.to_string_lossy()), ms: e.ms };
                     if w.want.kind == Kind::Other {
                         let _ = w.out.send(Some(Ok(said)));
-                    } else if self.ahead.change(self.dir, &w.want.line, |k| k.clean) {
+                    } else if self.ahead.change(self.dir, &w.want.line, |k| {
+                        k.fine |= said.code == 0;
+                        k.clean
+                    }) {
                         let _ = w.out.send(Some(Ok(said)));
                         self.given.push(w);
                     } else {
@@ -374,6 +425,10 @@ impl Ahead {
     }
 
     fn change<T>(&self, dir: &Path, line: &str, f: impl FnOnce(&mut Known) -> T) -> T {
+        if is_half(line) {
+            // Nobody asks for it by itself, and all of the tests have proven themselves.
+            return f(&mut Known { clean: true, ..Default::default() });
+        }
         let mut known = self.known.lock().unwrap();
         let i = known.iter().position(|k| k.dir == dir && k.line == line).unwrap_or_else(|| {
             if known.len() >= MAX {
@@ -413,6 +468,7 @@ impl Ahead {
             // Nobody wants to know any more what they were like before.
             p.stop();
             p.attempts.clear();
+            p.halved = false;
         }
         Ok(key)
     }
@@ -433,36 +489,120 @@ impl Ahead {
 
     /// Someone asks for this check, so it is worth doing it ahead.
     fn used(&self, dir: &Path, line: &str, kind: Kind) -> Known {
+        let tool = checks::tool(dir, line).unwrap_or_default();
+        // The same program with other words does not have to prove itself from the start,
+        // but is compared soon.
+        let proven = !tool.is_empty() && self.known.lock().unwrap().iter().any(|k| k.dir == dir && k.tool == tool && k.kind == kind && k.clean && k.trusted());
         self.change(dir, line, |k| {
-            k.kind = kind;
+            if k.asked == 0 && proven {
+                (k.same, k.unseen, k.clean) = (PROOFS, UNSEEN - PROOFS, true);
+            }
+            (k.kind, k.tool) = (kind, tool);
             k.used = clock::now_ms();
             k.asked += 1;
             k.clone()
         })
     }
 
+    /// What people ask for in this project after this check, in their order, and then
+    /// the rest. Whoever changes a file and checks it at once leaves no time to do
+    /// anything ahead, but the next check is known while this one runs.
+    fn followers(&self, dir: &Path, line: &str) -> Vec<Want> {
+        let before = self.known.lock().unwrap().iter().find(|k| k.dir == dir && k.line == line).map_or(0, |k| k.used);
+        let now = clock::now_ms();
+        let known = self.views().into_iter().filter(|k| k.dir == dir && k.line != line && k.used + ACTIVE > now && k.different < DOUBTS);
+        let (mut after, rest): (Vec<Known>, Vec<Known>) = known.partition(|k| k.used > before);
+        after.reverse();
+        after.into_iter().chain(rest).map(|k| Want { line: k.line, kind: k.kind }).collect()
+    }
+
     /// Someone wants to run this check now.
     pub async fn ask(self: &Arc<Self>, dir: &Path, line: &str) -> Result<Answer> {
         let key = self.look_now(dir).await?;
+        let others = self.followers(dir, line);
         let known = self.used(dir, line, checks::kind_of_line(dir, line).unwrap_or_default());
         let peer = self.helper().filter(|_| known.different < DOUBTS);
-        let Some(peer) = peer else { return Ok(Answer { key, run: Where::Here, said: None }) };
+        let Some(peer) = peer else { return Ok(Answer::new(key, Where::Here)) };
         let ready = self.result(dir, line);
         if let Some(r) = &ready {
             let said = r.as_ref().ok().filter(|s| known.counts(s)).cloned();
             // Something failed there, and only this PC can say what it means.
             let run = if said.is_none() { Where::Here } else { Where::There };
-            return Ok(Answer { key, run, said });
+            self.told(dir, line, said.as_ref());
+            return Ok(Answer { said, ..Answer::new(key, run) });
         }
         // Then the other PC has no time for minutes.
+        let (installing, due) = self.with(dir, |p| (p.installing.is_some(), p.attempts.get(line).and_then(|a| a.due)));
+        let mut patience = None;
         let run = match known.way(self.strained(&peer)) {
-            _ if self.with(dir, |p| p.installing.is_some()) => Where::Here,
-            // Whoever loses is ended at once, and tests may have something to tidy up.
-            Where::Both if known.kind == Kind::Tests => Where::Here,
+            _ if installing => Where::Here,
+            // Whoever loses is ended at once, and tests may have something to tidy up. So
+            // only one PC runs them, or each of them a half.
+            Where::Both if known.kind == Kind::Tests => {
+                let left = due.map(|d| d.saturating_duration_since(Instant::now()).as_millis() as u64);
+                let (way, most) = known.quickest(left);
+                patience = most;
+                way
+            }
             way => way,
         };
-        self.want(&peer, dir, &key, vec![Want { line: line.into(), kind: known.kind }]);
-        Ok(Answer { key, run, said: None })
+        let mine = Want { line: line.into(), kind: known.kind };
+        if run == Where::Halves {
+            let half = checks::half_of_line(line, 2);
+            self.with(dir, |p| {
+                if p.key == key {
+                    p.stop();
+                    p.halved = true;
+                }
+            });
+            self.want(&peer, dir, &key, vec![Want { line: half, kind: Kind::Tests }]);
+        } else {
+            self.want(&peer, dir, &key, std::iter::once(mine).chain(others).collect());
+        }
+        Ok(Answer { patience, ..Answer::new(key, run) })
+    }
+
+    /// Someone gets this answer, so it is no news any more.
+    fn told(&self, dir: &Path, line: &str, said: Option<&Said>) {
+        if let Some(s) = said {
+            self.change(dir, line, |k| k.fine = s.code == 0);
+        }
+    }
+
+    /// What was fine before and is wrong now, for someone who wants to stop working in
+    /// this folder. Everything is told only once.
+    pub async fn news(self: &Arc<Self>, folder: &Path) -> Result<Option<String>> {
+        let known: Vec<Known> = self.views().into_iter().filter(|k| k.used + ACTIVE > clock::now_ms()).collect();
+        let small = |d: &Path| d.to_string_lossy().to_lowercase();
+        let Some(dir) = folder.ancestors().find_map(|a| known.iter().find(|k| small(&k.dir) == small(a))).map(|k| k.dir.clone()) else { return Ok(None) };
+        let Some(peer) = self.helper() else { return Ok(None) };
+        // The same program with other words mostly says the same again.
+        let mut mine: Vec<Known> = vec![];
+        for k in known {
+            if k.dir == dir && k.fine && k.kind != Kind::Other && k.trusted() && !mine.iter().any(|m| m.tool == k.tool) {
+                mine.push(k);
+            }
+        }
+        if mine.is_empty() {
+            return Ok(None);
+        }
+        let end = Instant::now() + STOPPING;
+        let key = self.look_now(&dir).await?;
+        self.want(&peer, &dir, &key, mine.iter().map(|k| Want { line: k.line.clone(), kind: k.kind }).collect());
+        let mut news = vec![];
+        for k in mine {
+            let Ok(Ok(said)) = tokio::time::timeout_at(end.into(), self.wait(&dir, &k.line, &key)).await else { continue };
+            if said.code == 0 {
+                continue;
+            }
+            self.told(&dir, &k.line, Some(&said));
+            let text = crate::plain(&said.output);
+            let from = text.char_indices().rev().nth(TOLD).map_or(0, |(i, _)| i);
+            let maybe = if k.kind == Kind::Tests { " That PC is slower, so run it here before you change anything." } else { "" };
+            news.push(format!("`{}` was fine before and ends with {} now.{maybe}\n{}", k.line, said.code, text[from..].trim()));
+        }
+        self.save();
+        Ok((!news.is_empty()).then(|| news.join("\n\n")))
     }
 
     /// The end of a check there, if it has ended.
@@ -480,6 +620,7 @@ impl Ahead {
             };
             let k = self.used(dir, &line, kind);
             let said = self.result(dir, &line).and_then(|r| r.ok()).filter(|s| helper.is_some() && k.counts(s));
+            self.told(dir, &line, said.as_ref());
             Unit { line, kind, here: k.here, there: k.there, trusted: k.trusted(), said }
         };
         let units = lines.into_iter().map(unit).collect();
@@ -534,6 +675,7 @@ impl Ahead {
         let said = self.wait(dir, line, key).await?;
         let looks = checks::kind_of_line(dir, line) == Some(Kind::Looks);
         ensure!(said.code == 0 || looks, "it failed there, which may only mean that the PC is slower or has no passwords");
+        self.told(dir, line, Some(&said));
         Ok(said)
     }
 
@@ -551,6 +693,7 @@ impl Ahead {
             return self.save();
         };
         self.change(&dir, &line, |k| {
+            k.fine = here.code == 0;
             if !rough || k.here == 0 {
                 k.here = here.ms;
             }
@@ -575,9 +718,12 @@ impl Ahead {
                 return;
             }
             for want in wants {
+                if p.halved && want.kind == Kind::Tests && !is_half(&want.line) {
+                    continue;
+                }
                 if !p.attempts.get(&want.line).is_some_and(Attempt::counts) {
                     let (out, result) = watch::channel(None);
-                    p.attempts.insert(want.line.clone(), Attempt { result });
+                    p.attempts.insert(want.line.clone(), Attempt { result, due: None });
                     p.queue.push(Waiting { want, out });
                 }
             }
@@ -601,8 +747,39 @@ impl Ahead {
                 (p.look.clone(), p.queue.drain(..n).collect::<Vec<_>>())
             });
             let Some((look, waiting)) = next.filter(|(_, w)| !w.is_empty()) else { return };
+            self.expect(dir, turn, &waiting);
             self.batch(peer, dir, turn, &look, waiting).await;
         }
+    }
+
+    /// Remembers when these will probably be done, as far as that is known.
+    fn expect(&self, dir: &Path, turn: u64, waiting: &[Waiting]) {
+        let times = |line: &str| self.known.lock().unwrap().iter().find(|k| k.dir == dir && k.line == line).map_or(0, |k| k.there);
+        let begin = Instant::now() + Duration::from_millis(WAY);
+        let (mut looks, mut after, mut due) = (0, 0, vec![]);
+        for w in waiting {
+            let ms = times(&w.want.line);
+            if ms == 0 {
+                // Nobody knows how long the ones after it have to wait.
+                break;
+            }
+            // Those that only look run at the same time, and everything else after them.
+            let end = if w.want.kind == Kind::Looks {
+                looks = looks.max(ms);
+                ms
+            } else {
+                after += ms;
+                looks + after
+            };
+            due.push((w.want.line.clone(), begin + Duration::from_millis(end)));
+        }
+        self.mine(dir, turn, |p| {
+            for (line, at) in due {
+                if let Some(a) = p.attempts.get_mut(&line) {
+                    a.due = Some(at);
+                }
+            }
+        });
     }
 
     async fn batch(&self, peer: &Peer, dir: &Path, turn: u64, look: &Look, waiting: Vec<Waiting>) {
@@ -768,6 +945,17 @@ mod tests {
         assert!(k.trusted() && k.counts(&out(5)) && !k.counts(&Said { code: 1, ..out(5) }));
         k.compare(&out(5), &out(4));
         assert!(!k.trusted());
+    }
+
+    #[test]
+    fn tests_run_where_they_are_done_first() {
+        let k = Known { kind: Kind::Tests, files: 42, here: 20_000, there: 26_000, ..Default::default() };
+        assert_eq!(k.quickest(None).0, Where::Halves);
+        assert_eq!(k.quickest(Some(25_000)).0, Where::Halves);
+        assert_eq!(k.quickest(Some(3000)), (Where::There, Some(13_000)));
+        // Too few to share.
+        let k = Known { files: 2, ..k };
+        assert_eq!((k.quickest(None).0, k.quickest(Some(21_000)).0, k.quickest(Some(17_000)).0), (Where::Here, Where::Here, Where::There));
     }
 
     #[test]

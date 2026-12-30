@@ -41,10 +41,11 @@ pub enum Kind {
     Other,
 }
 
-/// Whether this runs all tests with Vitest, and nothing that writes a report,
-/// ends early or waits for changes.
+/// Whether this runs tests with Vitest, all of them or those of some files, and
+/// nothing that writes a report, ends early or waits for changes.
 fn all_tests(words: &[&str]) -> bool {
-    matches!(words, ["vitest", "run", rest @ ..] if rest.iter().all(|w| ["--silent", "--no-color"].contains(w)))
+    let file = |w: &str| !w.starts_with('-') && !w.contains("..") && !w.contains(':');
+    matches!(words, ["vitest", "run", rest @ ..] if rest.iter().all(|w| ["--silent", "--no-color"].contains(w) || file(w)))
 }
 
 const SIGNS: [char; 10] = ['|', '<', '>', '^', '%', '&', ';', '$', '`', '\n'];
@@ -131,6 +132,36 @@ pub fn kind_of_line(dir: &Path, line: &str) -> Option<Kind> {
     words.split_first().and_then(|(program, rest)| kind(dir, program, rest))
 }
 
+/// The program that does the work of a check, for example `eslint`. Other words for the
+/// same program change what it looks at, but not whether it says the same everywhere.
+pub fn tool(dir: &Path, line: &str) -> Option<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let text = match words[..] {
+        ["npx", ..] => words[1..].join(" "),
+        ["npm", "run", name, ..] => scripts(dir)?.get(name)?.as_str()?.to_string(),
+        _ => return None,
+    };
+    let first = text.split_whitespace().find(|w| !w.starts_with('-'))?;
+    (!text.contains(" && ")).then(|| first.to_string())
+}
+
+/// What makes Vitest run only one half of its files. Both halves are all of them.
+pub fn half(program: &str, words: &[String], n: u32) -> Vec<String> {
+    let mut words = words.to_vec();
+    // npm keeps for itself what comes before this.
+    if program == "npm" && !words.iter().any(|w| w == "--") {
+        words.push("--".into());
+    }
+    words.push(format!("--shard={n}/2"));
+    words
+}
+
+/// The same for a whole command line.
+pub fn half_of_line(line: &str, n: u32) -> String {
+    let program = line.split(' ').next().unwrap_or_default();
+    half(program, &line.split(' ').map(String::from).collect::<Vec<_>>(), n).join(" ")
+}
+
 /// Commands of a project that are worth running when nobody waits, the quick ones
 /// first.
 pub fn offered(dir: &Path) -> Vec<String> {
@@ -174,6 +205,36 @@ pub fn counts(output: &str) -> Vec<String> {
     essence(output).into_iter().filter(|l| l.starts_with("Test Files ") || l.starts_with("Tests ")).collect()
 }
 
+/// How many files with tests there were.
+pub fn files(output: &str) -> u32 {
+    let total = |l: &String| l.strip_prefix("Test Files ")?.rsplit_once('(')?.1.trim_end_matches(')').parse().ok();
+    counts(output).iter().find_map(total).unwrap_or(0)
+}
+
+/// The numbers of two halves as one, the way that Vitest writes them.
+pub fn sum(halves: [&str; 2]) -> Option<String> {
+    let mut lines = vec![];
+    for name in ["Test Files", "Tests"] {
+        let (mut parts, mut total) = (Vec::<(String, u32)>::new(), 0);
+        for half in halves {
+            let line = counts(half).into_iter().find_map(|l| l.strip_prefix(name).map(String::from))?;
+            let (list, all) = line.rsplit_once('(')?;
+            total += all.trim_end_matches(')').parse::<u32>().ok()?;
+            for part in list.split('|') {
+                let (n, what) = part.trim().split_once(' ')?;
+                let n: u32 = n.parse().ok()?;
+                match parts.iter_mut().find(|p| p.0 == what) {
+                    Some(p) => p.1 += n,
+                    None => parts.push((what.into(), n)),
+                }
+            }
+        }
+        let list: Vec<_> = parts.iter().map(|(what, n)| format!("{n} {what}")).collect();
+        lines.push(format!("{name:>11}  {} ({total})", list.join(" | ")));
+    }
+    Some(lines.join("\n"))
+}
+
 /// Replaces the folder `there` by `here` in an output, however it is written.
 pub fn moved(output: &str, there: &str, here: &str) -> String {
     let there = there.trim_end_matches('\\');
@@ -203,7 +264,7 @@ mod tests {
         let check = |program: &str, line: &str| kind(program, line) == Some(Kind::Looks);
         let scripts = r#"{ "scripts": {
             "typecheck": "tsc --noEmit", "lint": "eslint", "format:check": "prettier --check \"src/**/*.ts\"", "both": "tsc --noEmit -p . && eslint src",
-            "build": "next build", "test": "vitest run", "cover": "vitest run --coverage", "tests": "tsc --noEmit && vitest run", "one": "vitest run src/a.test.ts",
+            "build": "next build", "test": "vitest run", "cover": "vitest run --coverage", "tests": "tsc --noEmit && vitest run", "one": "vitest run src/a.test.ts --bail=1",
             "live": "vitest",  "emit": "tsc", "watch": "tsc --noEmit --watch", "fix": "eslint --fix=true", "write": "prettier --write .",
             "piped": "eslint . | more", "after": "tsc --noEmit && node deploy.js", "wrapped": "cross-env A=1 tsc --noEmit", "env": "eslint %HOME%",
             "around": "eslint .", "prearound": "node generate.js", "nested": "npm run lint", "seq": "tsc --noEmit & del x" } }"#;
@@ -219,15 +280,18 @@ mod tests {
         ] {
             assert!(!check("npm", no), "{no}");
         }
-        for yes in ["test", "t", "run test", "test --silent", "test -- --silent"] {
+        for yes in ["test", "t", "run test", "test --silent", "test -- --silent", "test -- src/a.test.ts", "test -- a b"] {
             assert_eq!(kind("npm", yes), Some(Kind::Tests), "{yes}");
         }
-        for no in ["run cover", "run tests", "run one", "run live", "test -- src/a.test.ts", "test -- -u", "test -- --shard=1/2", "test -- --bail=1"] {
+        for no in ["run cover", "run tests", "run one", "run live", "test -- ../a.test.ts", "test -- C:/a.test.ts", "test -- -u", "test -- --shard=1/2", "test -- --bail=1"] {
             assert_eq!(kind("npm", no), None, "{no}");
         }
         assert_eq!(kind_of_line(d.path(), "npm run test"), Some(Kind::Tests));
         assert_eq!(kind_of_line(d.path(), "npm run test && npm run build"), None);
         assert!(!check("npx", "tsc --noEmit"), "it would be downloaded");
+        let tool = |line: &str| tool(d.path(), line).unwrap_or_default();
+        assert_eq!((tool("npm run lint"), tool("npx --no-install eslint src"), tool("npm run lint -- src")), ("eslint".into(), "eslint".into(), "eslint".into()));
+        assert_eq!((tool("npm run both"), tool("npm run missing"), tool("node x.js")), Default::default());
         fs::create_dir_all(d.path().join("node_modules/.bin")).unwrap();
         fs::write(d.path().join("node_modules/.bin/tsc.cmd"), "").unwrap();
         for (line, yes) in [("tsc --noEmit", true), ("--no-install tsc -p . --noEmit", true), ("tsc", false), ("-p typescript tsc --noEmit", false), ("eslint .", false), ("create-next-app", false)] {
@@ -252,6 +316,12 @@ mod tests {
         let out = |time: &str| format!("\u{1b}[2m Test Files \u{1b}[22m 1 failed | 41 passed (42)\n      Tests  1 failed | 380 passed (381)\n   Duration  {time}s\n");
         assert_eq!(counts(&out("27.85")), ["Test Files 1 failed | 41 passed (42)", "Tests 1 failed | 380 passed (381)"]);
         assert_eq!(counts(&out("1")), counts(&out("2")));
+        assert_eq!((files(&out("1")), files("nothing")), (42, 0));
+        let other = "Test Files  20 passed | 1 skipped (21)\n Tests  99 passed (99)";
+        assert_eq!(sum([&out("1"), other]).unwrap(), " Test Files  1 failed | 61 passed | 1 skipped (63)\n      Tests  1 failed | 479 passed (480)");
+        assert_eq!(sum([&out("1"), "it broke"]), None);
+        let half = |program: &str, line: &str| half(program, &line.split(' ').map(String::from).collect::<Vec<_>>(), 2).join(" ");
+        assert_eq!((half("npm", "run test"), half("npm", "run test -- --silent"), half("npx", "vitest run")), ("run test -- --shard=2/2".into(), "run test -- --silent --shard=2/2".into(), "vitest run --shard=2/2".into()));
         let usual = |line: &str| usual("npm", line.split(' ').map(String::from).collect()).join(" ");
         assert_eq!((usual("test"), usual("t -- --silent"), usual("run-script lint"), usual("run lint")), ("run test".into(), "run test -- --silent".into(), "run lint".into(), "run lint".into()));
     }
