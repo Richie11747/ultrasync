@@ -10,7 +10,6 @@ Joins two Windows PCs, also an older one, directly and without a cloud.
   mouse button in Explorer. Copy text or a picture here and paste it there.
 - **The other PC works for you.** Builds, tests and other commands run there. You
   can turn this PC off meanwhile, and the changed files come back by themselves.
-
 - **One command for all checks.** `usync check` runs types, lint, format and tests of a
   project on both PCs at once. While you work, the other PC does them ahead, so the
   result is often there before you ask.

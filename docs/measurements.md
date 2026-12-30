@@ -158,6 +158,7 @@ project with 42 files of tests. Every round begins with a changed file.
 | The same again after a minute, nothing changed | the same | 0.0 to 0.1 s, once 16.6 s |
 | The four one after another, with npm | 45 and 43 s | |
 | Typecheck and lint at once on the desktop | | 13.5 and 13.3 s |
+| `next build`, only on the desktop | 29.9 s | 91.4 s the first time, then 31.7 s |
 
 - Before the desktop is trusted, everything also runs here, which took 32 to 35 s.
 - The first installation of packages took about two minutes to four. It used to begin
@@ -172,11 +173,18 @@ project with 42 files of tests. Every round begins with a changed file.
 - **A restart without logging in:** the desktop was back 17 to 18 s after it left. A
   command that waited for its turn was finished afterwards. One that had already begun
   stays interrupted on purpose, because running it twice could do harm.
-- New versions were on the desktop within 8 s, five times.
+- New versions were on the desktop within 8 s, six times.
+- After ten answers that nobody has compared, this PC runs a check once more itself. Such
+  a round took 26 to 28 s, and 58 s right after a new version.
 
-`next build` failed there with both Turbopack and webpack, because SWC asks Windows for
-full paths. With only the right to pass through folders and all other limits of the
-worker it takes 41 s on the laptop. See `lock.rs` for what protects files of people then.
+`next build` failed there at first, with both Turbopack and webpack, because SWC asks
+Windows for full paths. Now commands may pass through folders once every file of people is
+closed to them, see `lock.rs`. On the real desktop they had that right within a minute
+after the update, and `C:\Users`, the public files, the profile `Default` and the keys and
+received files of UltraSync still refused them.
+
+The whole trial of the silent PC on the laptop took 552 s and found nothing wrong. No
+command could read, change or open a closed file, and Windows was as before afterwards.
 
 ## Still open
 

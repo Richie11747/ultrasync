@@ -3158,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "usync-agent"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3176,7 +3176,7 @@ dependencies = [
 
 [[package]]
 name = "usync-app"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3202,7 +3202,7 @@ dependencies = [
 
 [[package]]
 name = "usync-cli"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3220,7 +3220,7 @@ dependencies = [
 
 [[package]]
 name = "usync-core"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "usync-jobs"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "usync-net"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3271,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "usync-service"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "ring",
@@ -3289,7 +3289,7 @@ dependencies = [
 
 [[package]]
 name = "usync-sync"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "blake3",
