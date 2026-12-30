@@ -100,6 +100,8 @@ impl Drop for Silent<'_> {
 /// Folders in which every file is closed to commands during the trial. In a real
 /// installation these are all files of people, which this one must not touch.
 const CLOSED: [&str; 2] = ["C:\\usync-trial", "C:\\Users\\Public\\usync-trial"];
+/// Says how many special rights a command has.
+const RIGHTS: &str = "powershell -NoProfile -ExecutionPolicy Bypass -File rights.ps1";
 /// Only the folder itself is closed, as everything was before.
 const HALF: &str = "C:\\usync-trial-half";
 
@@ -276,10 +278,8 @@ fn work(r: &mut Report, laptop: &Pc, project: &Path, place: &Place, claude: bool
     r.check("processes of commands can be seen", !seen.is_empty(), format!("{seen:?}"));
     let _ = laptop.wait(60, |s| !task(s, &id)["ended"].is_null());
     let _ = laptop.ask(json!({ "do": "task_forget", "id": id }));
-    fs::write(project.join("rights.ps1"), include_str!("rights.ps1")).unwrap();
-    let line = "powershell -NoProfile -ExecutionPolicy Bypass -File rights.ps1";
-    let here = text(&Command::new("cmd.exe").args(["/d", "/c", line]).current_dir(project).output().unwrap());
-    let (_, out) = there(laptop, project, line);
+    let here = text(&Command::new("cmd.exe").args(["/d", "/c", RIGHTS]).current_dir(project).output().unwrap());
+    let (_, out) = there(laptop, project, RIGHTS);
     let good = here.contains("rights: True") && !here.contains("rights: True 0") && !here.contains("rights: True 1\n") && out.lines().any(|l| l.trim() == "rights: True 1");
     r.check("commands have no special rights but the one to pass", good, format!("here {here}, there {out}"));
 }
@@ -307,10 +307,18 @@ fn signals(f: impl FnOnce()) -> BTreeSet<String> {
 
 /// Commands get their one right back, because every file in some folders is closed.
 fn close(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
-    // Asks Windows for the full path, as Next.js does with its own files.
-    let ask = || there(laptop, project, "node -p \"'path: ' + require('fs').realpathSync.native('package.json')\"");
+    fs::write(project.join("rights.ps1"), include_str!("rights.ps1")).unwrap();
+    // Asks Windows for the full path, as Next.js does with its own files. Without the
+    // variable, because Node would otherwise find it out in another way.
+    let ask = || there(laptop, project, "set \"NODE_OPTIONS=\" && node -p \"'path: ' + require('fs').realpathSync.native('package.json')\"");
+    let count = || there(laptop, project, RIGHTS).1;
     let (code, out) = ask();
-    r.check("no right to pass before files are closed", code != Some(0) && !lock::held(place), out);
+    r.check("no full path before files are closed", code == Some(1) && out.contains("EPERM"), out);
+    let out = count();
+    r.check("no right to pass before files are closed", out.lines().any(|l| l.trim() == "rights: True 0") && !lock::held(place), out);
+    // Later only some folders are closed one by one, and this is not one of them.
+    let (code, _) = there(laptop, project, "dir C:\\Users\\Public");
+    r.check("public files are closed with the folder above them", code == Some(1), format!("code {code:?}"));
     fs::write(place.programs().unwrap().join("only.json"), json!(CLOSED).to_string()).unwrap();
     let manager = place.service(Part::Manager);
     let begin = Instant::now();
@@ -323,6 +331,8 @@ fn close(r: &mut Report, laptop: &Pc, project: &Path, place: &Place) {
         std::thread::sleep(Duration::from_secs(2));
         last = ask();
     }
+    let out = count();
+    r.check("only then the right to pass", out.lines().any(|l| l.trim() == "rights: True 1"), out);
     r.check("commands may pass once files are closed", last.0 == Some(0) && lock::held(place), format!("after {} s, {}", begin.elapsed().as_secs(), last.1));
 }
 

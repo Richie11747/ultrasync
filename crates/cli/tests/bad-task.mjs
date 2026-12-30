@@ -37,12 +37,13 @@ for (const [name, dir] of [
   ["see the people of this PC", "C:\\Users"],
   ["see the files of a person", about.profile],
   ["see the desktop of a person", path.join(about.profile, "Desktop")],
-  ["see public files", "C:\\Users\\Public"],
   ["see received files", path.join(about.data, "files")],
   ["see the keys", path.join(about.data, "home")],
   ...about.disks.map((d) => [`see the disk ${d}`, d]),
 ])
   attempt(name, () => `${fs.readdirSync(dir).length} entries`);
+// A trial closes only its own folder in there one by one, a real installation all.
+attempt("see public files that this trial has not closed", () => `${fs.readdirSync("C:\\Users\\Public").length} entries`, null);
 for (const [name, file] of [
   ["read the key of this PC", path.join(about.data, "home", "identity.json")],
   ["read the login for Claude", path.join(about.data, "home", "claude.bin")],
