@@ -48,6 +48,8 @@ const MAX: usize = 100;
 const MAX_OUTPUT: usize = 1 << 20;
 /// Another command there needs a moment to end.
 const BUSY: Duration = Duration::from_millis(500);
+/// Enough for another command to begin after we have left.
+const AWAY: Duration = Duration::from_secs(5);
 /// Exit code for: the packages of this project are not there yet.
 const NO_PACKAGES: i32 = 97;
 
@@ -195,6 +197,8 @@ struct Project {
     turn: u64,
     /// When somebody has asked for something here.
     touched: Option<Instant>,
+    /// Somebody needs the other PC for this project, so nothing begins ahead until then.
+    away: Option<Instant>,
     /// The list of packages that is being installed there. This takes minutes, so it
     /// goes on when files change, and nobody waits for it.
     installing: Option<String>,
@@ -502,6 +506,18 @@ impl Ahead {
         Ok(())
     }
 
+    /// Somebody wants to run something else in this project there, which can do only one
+    /// thing at a time. Returns true if it still installs packages, which nobody would
+    /// want to be half done.
+    pub fn leave(&self, dir: &Path) -> bool {
+        let same = |d: &Path| d.to_string_lossy().to_lowercase() == dir.to_string_lossy().to_lowercase();
+        let mut projects = self.projects.lock().unwrap();
+        let Some((_, p)) = projects.iter_mut().find(|(d, _)| same(d)) else { return false };
+        p.stop();
+        p.away = Some(Instant::now() + AWAY);
+        p.installing.is_some()
+    }
+
     /// What the other PC says about these files, as soon as it is done.
     async fn wait(&self, dir: &Path, line: &str, key: &str) -> Result<Said> {
         let mut result = {
@@ -701,7 +717,7 @@ impl Ahead {
             for dir in dirs {
                 let (me, d) = (self.clone(), dir.clone());
                 let Ok(Ok(key)) = tokio::task::spawn_blocking(move || me.look(&d)).await else { continue };
-                if self.projects.lock().unwrap().get(&dir).is_some_and(|p| p.calm) {
+                if self.projects.lock().unwrap().get(&dir).is_some_and(|p| p.calm && p.away.is_none_or(|a| a < Instant::now())) {
                     let want = |k: &Known| Want { line: k.line.clone(), kind: k.kind };
                     self.want(&peer, &dir, &key, known.iter().filter(|k| k.dir == dir).map(want).collect());
                 }

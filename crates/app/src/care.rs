@@ -310,7 +310,7 @@ mod tests {
         assert!(!care.ready(pb.fingerprint), "it is silent and has nothing yet");
         let project = d.path().join("project");
         fs::create_dir(&project).unwrap();
-        let work = Tasks::new(a.clone(), care.clone());
+        let work = Tasks::new(a.clone(), care.clone(), crate::ahead::Ahead::new(a.clone(), care.clone(), || false));
         work.start(&pb, &project, "where node").unwrap();
         let state = || serde_json::to_value(work.views()).unwrap()[0]["state"].as_str().unwrap().to_string();
         sleep(Duration::from_secs(2)).await;

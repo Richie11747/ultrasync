@@ -1,7 +1,7 @@
 //! Commands on the other PC. A task belongs to that PC, so it goes on when this
 //! one sleeps, restarts or closes UltraSync. Here we only remember it, follow
 //! its output, and bring back the result as soon as the other PC is reachable.
-use crate::care::Care;
+use crate::{ahead::Ahead, care::Care};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -156,6 +156,7 @@ impl Task {
 pub struct Tasks {
     hub: Arc<Hub>,
     care: Arc<Care>,
+    ahead: Arc<Ahead>,
     list: Mutex<Vec<Task>>,
 }
 
@@ -292,8 +293,8 @@ impl Screen for Output<'_> {
 }
 
 impl Tasks {
-    pub fn new(hub: Arc<Hub>, care: Arc<Care>) -> Arc<Self> {
-        Arc::new(Self { hub, care, list: Default::default() })
+    pub fn new(hub: Arc<Hub>, care: Arc<Care>, ahead: Arc<Ahead>) -> Arc<Self> {
+        Arc::new(Self { hub, care, ahead, list: Default::default() })
     }
 
     /// Continues with the tasks from the last time. Must be called inside the
@@ -691,7 +692,14 @@ impl Tasks {
                     };
                     // Before it starts: the answer could get lost.
                     self.save(id, |s| s.sent = Some(sent.clone()))?;
-                    run::start(way, &peer, &sent, id, &mut out).await?;
+                    let mut tries = 0;
+                    while let Err(e) = run::start(way, &peer, &sent, id, &mut out).await {
+                        // What was done ahead there makes way.
+                        let patience = if self.ahead.leave(&saved.dir) { run::INSTALLING } else { run::LEAVING };
+                        ensure!(run::is_busy(&e) && tries < patience, e);
+                        tries += 1;
+                        sleep(run::PAUSE).await;
+                    }
                     self.save(id, |s| s.started = true)?;
                     self.with(id, |t| t.view.handed = true);
                 }
@@ -862,7 +870,10 @@ mod tests {
     }
 
     fn list(hub: &Arc<Hub>) -> Arc<Tasks> {
-        let tasks = Tasks::new(hub.clone(), Care::new(hub.clone(), |_| Ok(vec![])));
+        let tasks = {
+            let care = Care::new(hub.clone(), |_| Ok(vec![]));
+            Tasks::new(hub.clone(), care.clone(), Ahead::new(hub.clone(), care, || false))
+        };
         tasks.resume();
         tasks
     }

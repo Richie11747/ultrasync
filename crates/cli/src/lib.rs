@@ -347,7 +347,28 @@ impl Screen for Terminal<'_> {
 async fn run_command(home: &Home, auto: bool, dir: &Path, get: &[String], line: &str) -> Result<i32> {
     let there = |peer: Peer| async move {
         let sent = run::prepare(dir, line, get, home.config()?.may_send_secrets(dir)).await?;
-        run::remote(Way::Direct(home), &peer, &sent, &mut Terminal(&peer.name)).await
+        let mut tries = 0;
+        loop {
+            let r = run::remote(Way::Direct(home), &peer, &sent, &mut Terminal(&peer.name)).await;
+            if !r.as_ref().is_err_and(|e| e.is::<run::NotStarted>() && run::is_busy(e)) {
+                return r;
+            }
+            // What our own UltraSync does ahead there makes way.
+            let request = json!({ "do": "check_leave", "dir": dir });
+            let installing = match usync_app::ask_running(home, &request, std::time::Duration::from_secs(5)) {
+                Some(Ok(v)) => v == true,
+                _ => return r,
+            };
+            // Whoever would also run it here does not wait for minutes.
+            if tries >= if installing && !auto { run::INSTALLING } else { run::LEAVING } {
+                return r;
+            }
+            if tries == 0 && installing {
+                eprintln!("usync: {} still installs the packages of this project, waiting", peer.name);
+            }
+            tries += 1;
+            tokio::time::sleep(run::PAUSE).await;
+        }
     };
     if !auto {
         return there(peers(home)?.remove(0)).await;

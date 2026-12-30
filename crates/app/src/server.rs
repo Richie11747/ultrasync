@@ -80,11 +80,12 @@ impl App {
         let mut b = [0; 32];
         getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
         let care = Care::new(hub.clone(), programs::mine);
-        let tasks = Tasks::new(hub.clone(), care.clone());
+        let ahead = Ahead::new(hub.clone(), care.clone(), sysinfo::on_battery);
+        let tasks = Tasks::new(hub.clone(), care.clone(), ahead.clone());
         Ok(Arc::new(Self {
             review: Review::new(hub.clone(), tasks.clone()),
             tasks,
-            ahead: Ahead::new(hub.clone(), care.clone(), sysinfo::on_battery),
+            ahead,
             care,
             silent: silent.map(|on| Mutex::new(Silent { on, busy: false, error: None })),
             hub,
@@ -423,6 +424,7 @@ impl App {
                 return Ok(json!(self.ahead.plan(&dir, lines).await?));
             }
             CheckNow { dir, key, wants } => self.ahead.now(&dir, &key, wants)?,
+            CheckLeave { dir } => return Ok(json!(self.ahead.leave(&dir))),
             ChecksForget => self.ahead.forget(),
             ReviewAdd { dir } => self.review.add(&dir)?,
             ReviewSet { dir, auto, backup, steps } => self.review.set(&dir, auto, backup, steps)?,
@@ -559,6 +561,8 @@ enum Action {
     /// From `usync check`: what belongs to it, and what the other PC should do of it.
     CheckPlan { dir: PathBuf },
     CheckNow { dir: PathBuf, key: String, wants: Vec<Want> },
+    /// From `usync run`, when the other PC is busy with this project.
+    CheckLeave { dir: PathBuf },
     ChecksForget,
     /// Projects that the other PC looks after, see `review`.
     ReviewAdd { dir: PathBuf },

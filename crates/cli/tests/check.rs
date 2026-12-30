@@ -158,6 +158,21 @@ fn checks_run_on_both_pcs() {
     assert!(code == Some(0) && said.contains("exactly these files ahead"), "{said}");
     assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
 
+    // Work ahead makes way at once for what someone wants, from the terminal and the window.
+    for i in 0..3 {
+        fs::write(p.join("a.ts"), format!("busy {i}")).unwrap();
+        // The tests there take three seconds and begin about two after the last change.
+        std::thread::sleep(Duration::from_millis(3500 + i * 700));
+        let out = Command::new(env!("CARGO_BIN_EXE_usync")).arg("--home").arg(laptop.home.path()).args(["run", "--", "echo mine"]).current_dir(&p).output().unwrap();
+        assert!(out.status.success() && text(&out).contains("mine"), "{}", text(&out));
+        fs::write(p.join("a.ts"), format!("busy again {i}")).unwrap();
+        std::thread::sleep(Duration::from_millis(3500 + i * 700));
+        let id = laptop.ask(json!({ "do": "run", "dir": p, "command": "echo mine too" })).unwrap();
+        let task = |s: &Value| s["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).cloned().unwrap_or_default();
+        laptop.until("the task", |s| !task(s)["ended"].is_null());
+        assert_eq!(task(&laptop.ask(json!({ "do": "state" })).unwrap())["code"], 0);
+    }
+
     // One that suddenly changes files is found among the others, which stay trusted.
     fs::write(p.join("writes"), "").unwrap();
     let out = check();

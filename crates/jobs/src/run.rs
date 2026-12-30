@@ -14,6 +14,7 @@ use std::{
     future::Future,
     io::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::{
     fs::File,
@@ -321,6 +322,18 @@ impl std::fmt::Display for NotStarted {
         f.write_str("the command was not started on the other PC")
     }
 }
+
+/// Whether another command still runs in this project there, so nothing has begun.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("PROJECT_BUSY")
+}
+
+/// Before the next try, when a project is busy.
+pub const PAUSE: Duration = Duration::from_millis(500);
+/// So many tries are enough for something that has just been told to end.
+pub const LEAVING: u32 = 20;
+/// And so many for packages that are being installed.
+pub const INSTALLING: u32 = 1200;
 
 /// Where the client shows what happens.
 pub trait Screen: Send {
