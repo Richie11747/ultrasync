@@ -269,6 +269,8 @@ impl Quiet {
 
 struct Slow {
     process: HANDLE,
+    /// What it gets back afterwards.
+    before: Ease,
     /// Whether it has given memory back.
     small: bool,
 }
@@ -295,8 +297,10 @@ impl Slow {
                 CloseHandle(h);
                 return None;
             }
-            efficient(h, true);
-            Some(Self { process: h, small: false })
+            // One that was born slow has never had anything of its own.
+            let before = if born { Ease::USUAL } else { Ease::of(h) };
+            Ease::SLOW.set(h);
+            Some(Self { process: h, before, small: false })
         }
     }
 }
@@ -305,24 +309,49 @@ impl Drop for Slow {
     fn drop(&mut self) {
         // SAFETY: we own the handle.
         unsafe {
-            efficient(self.process, false);
+            self.before.set(self.process);
             SetPriorityClass(self.process, NORMAL_PRIORITY_CLASS);
             CloseHandle(self.process);
         }
     }
 }
 
-/// Slower, with less power and the first one to lose memory, or again as Windows likes.
-/// Old versions of Windows refuse some of this, and then only the priority counts.
-///
-/// # Safety
-/// Needs a valid handle.
-unsafe fn efficient(process: HANDLE, on: bool) {
-    let mask = if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 };
-    let s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: mask, StateMask: mask };
-    SetProcessInformation(process, ProcessPowerThrottling, (&raw const s).cast(), size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
-    let m = MEMORY_PRIORITY_INFORMATION { MemoryPriority: if on { MEMORY_PRIORITY_VERY_LOW } else { MEMORY_PRIORITY_NORMAL } };
-    SetProcessInformation(process, ProcessMemoryPriority, (&raw const m).cast(), size_of::<MEMORY_PRIORITY_INFORMATION>() as u32);
+/// How much Windows spares a process: whether it runs slower and with less power, and how
+/// early it loses memory. Old versions of Windows refuse some of this, and then only the
+/// priority counts.
+#[derive(Clone, Copy)]
+struct Ease {
+    control: u32,
+    throttled: u32,
+    memory: u32,
+}
+
+impl Ease {
+    const USUAL: Self = Self { control: 0, throttled: 0, memory: MEMORY_PRIORITY_NORMAL };
+    const SLOW: Self = Self { control: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, throttled: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, memory: MEMORY_PRIORITY_VERY_LOW };
+
+    /// # Safety
+    /// Needs a valid handle.
+    unsafe fn of(process: HANDLE) -> Self {
+        let mut s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
+        let mut m = MEMORY_PRIORITY_INFORMATION { MemoryPriority: 0 };
+        let power = GetProcessInformation(process, ProcessPowerThrottling, (&raw mut s).cast(), size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) != 0;
+        let memory = GetProcessInformation(process, ProcessMemoryPriority, (&raw mut m).cast(), size_of::<MEMORY_PRIORITY_INFORMATION>() as u32) != 0;
+        Self {
+            control: if power { s.ControlMask } else { 0 },
+            throttled: if power { s.StateMask } else { 0 },
+            memory: if memory { m.MemoryPriority } else { MEMORY_PRIORITY_NORMAL },
+        }
+    }
+
+    /// # Safety
+    /// Needs a valid handle.
+    unsafe fn set(self, process: HANDLE) {
+        let s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: self.control, StateMask: self.throttled };
+        SetProcessInformation(process, ProcessPowerThrottling, (&raw const s).cast(), size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+        let m = MEMORY_PRIORITY_INFORMATION { MemoryPriority: self.memory };
+        SetProcessInformation(process, ProcessMemoryPriority, (&raw const m).cast(), size_of::<MEMORY_PRIORITY_INFORMATION>() as u32);
+    }
 }
 
 #[cfg(test)]
@@ -340,7 +369,10 @@ mod tests {
     }
 
     fn start(line: &str) -> std::process::Child {
-        // This test may itself run while someone plays.
+        // This test may itself run while someone plays, or where everything has less memory
+        // from the start, as on the servers of GitHub. Programs take that over.
+        // SAFETY: this is our own process.
+        unsafe { Ease::USUAL.set(GetCurrentProcess()) };
         crate::job::command("cmd.exe").args(["/d", "/c", line]).creation_flags(crate::job::no_window() | NORMAL_PRIORITY_CLASS).spawn().unwrap()
     }
 
@@ -382,6 +414,22 @@ mod tests {
         for c in [&mut usual, &mut chosen, &mut game] {
             c.kill().unwrap();
         }
+    }
+
+    #[test]
+    fn a_program_gets_back_exactly_what_it_had() {
+        let mut lean = start("ping -n 30 127.0.0.1 >nul");
+        let h = lean.as_raw_handle();
+        // SAFETY: the process is held.
+        unsafe { Ease { memory: MEMORY_PRIORITY_LOW, ..Ease::SLOW }.set(h) };
+        let before = state(h);
+        assert_eq!(before, (NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, MEMORY_PRIORITY_LOW));
+        let mut q = Quiet(None);
+        q.ask(&[Process { id: lean.id(), parent: 0, tool: true }], 0);
+        assert_eq!(state(h), SLOW);
+        q.0 = None;
+        assert_eq!(state(h), before);
+        lean.kill().unwrap();
     }
 
     #[test]
