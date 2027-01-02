@@ -37,6 +37,8 @@ impl Pc {
             .env("CLAUDE_CONFIG_DIR", self.dir.join("claude"))
             .env("USYNC_BACKUPS", self.home.path().with_extension("backups"))
             .env("USYNC_LANG", "en")
+            // Counts only once somebody has chosen that games go first.
+            .env("USYNC_PLAYING", "1")
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

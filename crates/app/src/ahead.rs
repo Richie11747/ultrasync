@@ -24,6 +24,7 @@ use usync_agent::Hub;
 use usync_core::{
     clock,
     config::{read_json, write_json},
+    game,
     protocol::Step,
     Fingerprint, Peer,
 };
@@ -124,7 +125,7 @@ impl Known {
         self.same >= PROOFS && self.different < DOUBTS && self.unseen < UNSEEN
     }
 
-    /// `strained` means that this PC runs on battery or has too much to do.
+    /// `strained` means that this PC runs on battery, has a game to run or too much to do.
     fn way(&self, strained: bool) -> Where {
         match self.trusted() {
             false => Where::Here,
@@ -285,6 +286,9 @@ pub struct Plan {
     pub helper: Option<String>,
     /// It is still installing the packages of this project.
     pub installing: bool,
+    /// Someone plays here, so the other PC should do whatever it can.
+    #[serde(default)]
+    pub playing: bool,
     pub units: Vec<Unit>,
 }
 
@@ -450,7 +454,7 @@ impl Ahead {
     /// Whether this PC would rather not do it.
     fn strained(&self, peer: &Peer) -> bool {
         let (here, there) = (self.hub.links.system(), self.hub.links.stats(peer.fingerprint).map(|s| s.system));
-        (self.battery)() || here.zip(there).is_some_and(|(here, there)| run::overloaded(&here, &there).is_some())
+        (self.battery)() || game::playing() || here.zip(there).is_some_and(|(here, there)| run::overloaded(&here, &there).is_some())
     }
 
     /// Looks what the project is like now. Blocking.
@@ -628,7 +632,7 @@ impl Ahead {
             p.touched = Some(Instant::now());
             p.installing.is_some()
         });
-        Ok(Plan { installing, key, helper: helper.map(|p| p.name), units })
+        Ok(Plan { installing, playing: game::playing(), key, helper: helper.map(|p| p.name), units })
     }
 
     /// Lets the other PC run these at once, before anything it does ahead.
@@ -689,6 +693,7 @@ impl Ahead {
                 k.unseen += 1;
                 k.saved += k.here.saturating_sub(waited);
                 if ready { k.ready += 1 } else { k.first += 1 }
+                game::took(k.there);
             });
             return self.save();
         };

@@ -50,6 +50,10 @@ The other PC does them ahead after every change, and you get the answer from
 whichever PC has it first. A line starting with `usync:` says when it
 came from there. This works only in the Bash tool: PowerShell starts the real npm.
 
+When the person plays a game on this PC, start long commands with `usync run --auto -- …`.
+They then go to the other PC, and run here if it is off or does not have the program.
+For more than a few minutes of work, offer `usync handoff`: then this PC is free for the game.
+
 Run all browser tests with `usync check --browser` instead of `npx playwright test`, and in
 the background, because they take minutes. A few files of them are quicker without it, and
 `usync run -- npx playwright test e2e/login.spec.ts` keeps this PC free.

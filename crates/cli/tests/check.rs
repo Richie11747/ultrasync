@@ -144,16 +144,17 @@ fn checks_run_on_both_pcs() {
     fs::write(p.join("slow-there"), "").unwrap();
     let (code, said) = npm(&["test"]);
     assert!(code == Some(0) && said.contains("is fine, here"), "{said}");
+    // Before the next run, in which both PCs may agree again.
+    until("the difference", || known(&laptop, "npm run test")["same"] == 0);
     fs::write(p.join("broken-vitest"), "").unwrap();
     let (code, said) = npm(&["run", "test"]);
     assert!(code == Some(1) && said.contains("is wrong, here"), "{said}");
     fs::remove_file(p.join("slow-there")).unwrap();
     fs::remove_file(p.join("broken-vitest")).unwrap();
-    until("the difference", || known(&laptop, "npm run test")["same"] == 0);
     trust_again();
     // Nobody asks, and it is ready anyway.
     fs::write(p.join("a.ts"), "ahead").unwrap();
-    std::thread::sleep(Duration::from_secs(14));
+    std::thread::sleep(Duration::from_secs(25));
     let begin = Instant::now();
     let (code, said) = npm(&["run", "typecheck"]);
     assert!(code == Some(0) && said.contains("exactly these files ahead"), "{said}");
@@ -272,4 +273,77 @@ fn checks_run_on_both_pcs() {
     let _ = usync_app::ask_running(&laptop.home, &json!({ "do": "quit" }), Duration::from_secs(10));
     let out = out.expect("somebody still holds the output");
     assert!(out.status.success() && text(&out).contains("All 3"), "{}", text(&out));
+}
+
+#[test]
+fn a_game_sends_the_work_to_the_other_pc() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let p = dir.join("project");
+    fs::create_dir(&p).unwrap();
+    project(&p);
+    let (mut laptop, mut desktop) = (Pc::new(dir, "laptop", 48030), Pc::new(dir, "desktop", 48040));
+    laptop.home.save_peer(desktop.peer()).unwrap();
+    desktop.home.save_peer(laptop.peer()).unwrap();
+    laptop.start();
+    desktop.start();
+    laptop.until("the link", |s| s["peers"][0]["online"] == true && s["peers"][0]["stats"]["helper"] == true);
+    let usync = |words: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_usync")).arg("--home").arg(laptop.home.path()).args(words).current_dir(&p).output().unwrap();
+        (out.status.code(), text(&out))
+    };
+    let lines = ["npm run typecheck", "npm run lint", "npm run test"];
+    for i in 0..30 {
+        if lines.iter().all(|l| known(&laptop, l)["same"].as_u64() >= Some(2)) {
+            break;
+        }
+        assert!(i < 29, "they never agree");
+        fs::write(p.join("a.ts"), format!("trust {i}")).unwrap();
+        assert_eq!(usync(&["check"]).0, Some(0));
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    let where_it_runs = ["run", "--auto", "--", "node -p process.cwd()"];
+    fs::write(p.join("a.ts"), "no game").unwrap();
+    let (code, said) = usync(&["check"]);
+    assert!(code == Some(0) && said.contains("npm run test (here"), "{said}");
+
+    laptop.ask(json!({ "do": "set_games", "on": true })).unwrap();
+    laptop.until("the game", |s| s["me"]["playing"] == true);
+    fs::write(p.join("a.ts"), "a game").unwrap();
+    let (code, said) = usync(&["check"]);
+    assert!(code == Some(0) && lines.iter().all(|l| said.contains(&format!("{l} (desktop"))), "{said}");
+    let (code, said) = usync(&where_it_runs);
+    assert!(code == Some(0) && said.contains("someone plays here") && said.contains("workspaces"), "{said}");
+    let taken = laptop.ask(json!({ "do": "state" })).unwrap()["me"]["taken"].clone();
+    assert!(taken["count"] == 4 && taken["ms"].as_u64() > Some(0), "three checks and a command: {taken}");
+    // Claude Code hears about it.
+    let (code, said) = usync(&["playing"]);
+    assert!(code == Some(0) && said.contains("usync run --auto"), "{said}");
+    // Once it is logged in there, it can go on there and leave this PC to the game.
+    let there = laptop.ask(json!({ "do": "state" })).unwrap()["peers"][0]["id"].clone();
+    laptop.ask(json!({ "do": "login", "peer": there, "token": format!("sk-ant-oat01-{}", "x".repeat(60)) })).unwrap();
+    laptop.until("the login", |s| s["peers"][0]["stats"]["claude"] == true);
+    let (_, said) = usync(&["playing"]);
+    assert!(said.contains("usync run --auto") && said.contains("usync handoff"), "{said}");
+    // What only this PC has stays here.
+    let tools = dir.join("only-here");
+    fs::create_dir(&tools).unwrap();
+    fs::write(tools.join("onlyhere.cmd"), "@cd").unwrap();
+    let path = format!("{};{}", tools.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(env!("CARGO_BIN_EXE_usync")).arg("--home").arg(laptop.home.path()).args(["run", "--auto", "--", "onlyhere"]).current_dir(&p).env("PATH", path).output().unwrap();
+    let said = text(&out);
+    assert!(out.status.success() && said.contains("desktop has no onlyhere, running here") && !said.contains("workspaces"), "{said}");
+    // A slower PC may fail for no reason, so this one still has the last word.
+    fs::write(p.join("slow-there"), "").unwrap();
+    let (code, said) = usync(&["check"]);
+    assert!(code == Some(0) && said.contains("npm run test (here"), "{said}");
+    fs::remove_file(p.join("slow-there")).unwrap();
+    // Without the other PC everything still works.
+    desktop.kill();
+    laptop.until("the end of the link", |s| s["peers"][0]["online"] == false);
+    let (code, said) = usync(&where_it_runs);
+    assert!(code == Some(0) && !said.contains("workspaces"), "{said}");
+    laptop.ask(json!({ "do": "set_games", "on": false })).unwrap();
+    laptop.until("the end of the game", |s| s["me"]["playing"] == false);
+    assert_eq!(usync(&["playing"]), (Some(0), String::new()));
 }

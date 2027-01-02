@@ -195,6 +195,7 @@ pub fn send(home: &Home, paths: &[PathBuf]) -> Result<()> {
 impl App {
     /// The next start must not find us any more.
     fn closing(&self) {
+        usync_core::game::stop();
         let _ = std::fs::remove_file(running_file(&self.hub.home));
     }
 }

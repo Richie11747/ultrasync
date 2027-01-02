@@ -124,6 +124,26 @@ session stays as it was, because the other PC works on a fork of it.
   `browser.rs`. Balancing the times again after each run was tried, and tore something
   else apart each time.
 
+## While someone plays
+
+- **The other PC does not draw the game.** One picture in full HD has 8 MB, so 60 a second
+  need 4 Gbit/s. Compressed, they would fit, but then the whole game has to run there,
+  which only makes sense if that PC is the faster one. Programs for that exist.
+- **It takes the other work instead.** In a laptop the processor and the graphics share one
+  limit of power and one memory, so whatever leaves makes the game faster.
+- **Windows says what is a game**, from the list for its Game Mode. The game is asked only
+  for its name, so nothing that looks for cheats has a reason to mind.
+- **Only known programming tools give way**, and only those with the usual priority. What
+  was changed is remembered and taken back. After a crash of UltraSync they stay slow until
+  they are started again.
+- **Energy saver is only pointed out.** It can stay on at the charger and then overrides the
+  power mode, and the older question `GetSystemPowerStatus` says it is off. Windows has no
+  documented way for a program to turn it off, so the person does it.
+- **A command does not move once it runs.** Whoever loses is ended at once, and tests may
+  have something to tidy up. The next one goes to the other PC.
+- **Claude Code is told, not forced.** Only it knows whether a command needs what stays
+  here, such as passwords or a build in an ignored folder.
+
 ## Projects that are looked after
 
 - **A big check is a task with steps** that runs only when nobody waits for anything.

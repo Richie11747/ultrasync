@@ -34,8 +34,8 @@ Two PCs with 64-bit Windows 10 (version 1803 or newer) or Windows 11 on the same
 network. An older CPU is fine. The window uses Microsoft Edge WebView2, which
 updated Windows already has; without it, the same page opens in the browser.
 
-Two PCs do not become one faster Windows: games and ordinary programs do not speed
-up. There is no shared mouse and keyboard.
+Two PCs do not become one faster Windows: a game does not get the graphics card or the
+memory of the other one. There is no shared mouse and keyboard.
 
 ## Use
 
@@ -121,6 +121,30 @@ tests need what earlier files have left behind, so a failure in a new division c
 only after the file has failed again together with all files before it. That may make the
 first runs longer than on one PC. A division in which everything was fine is kept, and
 after two wrong ones the other PC gets all files. It has Chromium only.
+
+### Games
+
+With **Give way to games** in the settings, UltraSync notices when a game is in front.
+As long as you play, `usync check`, `usync run --auto` and the checks of Claude Code run
+on the other PC if they can. Programming tools that go on here, such as Node, Cargo, VS
+Code and Claude Code, get the lowest priority and the efficiency mode of Windows, and are
+as before 20 seconds after you leave the game. When less than 15 % of the memory is free,
+they also give back what they do not use just now. Browsers and voice chat stay as they
+are. The page shows how much the other PC has taken over.
+
+`usync run --auto` looks first whether the other PC has the program, and runs the command
+here if not. If Claude Code is connected, it hears with your next message that you play,
+and is asked to send long commands there. This adds one more entry to its settings. If it
+is logged in on the other PC, it also offers to go on there with longer work, so that
+nothing but the game is left here.
+
+This helps only while something else works on this PC. A game that runs alone does not
+get faster. UltraSync knows the games that Windows itself has recognized, and never
+changes anything about them.
+
+Windows 11 can keep its energy saver on although a laptop is plugged in, whatever power
+mode is chosen. UltraSync then says so on its page, because turning it off can matter more
+than all of the above: a pretended game went from 80 to 119 pictures a second.
 
 ### Claude Code
 

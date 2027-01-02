@@ -24,16 +24,18 @@ struct Share {
     there: Vec<usize>,
 }
 
-/// `helper` tells whether another PC can help.
-fn share(units: &[Unit], helper: bool) -> Share {
+/// `helper` tells whether another PC can help, and `playing` whether it should do
+/// everything it can, because someone plays here.
+fn share(units: &[Unit], helper: bool, playing: bool) -> Share {
     let mut s = Share::default();
     for (i, u) in units.iter().enumerate().filter(|(_, u)| u.said.is_none()) {
         // Tests need the most processors, and more of them are here. What is not proven
         // yet runs on both PCs, to see whether they say the same.
-        if !helper || u.kind == Kind::Tests || u.kind == Kind::Looks && !u.trusted {
+        let tests = u.kind == Kind::Tests && !(playing && u.trusted);
+        if !helper || tests || u.kind == Kind::Looks && !u.trusted {
             s.here.push(i);
         }
-        if helper && !(u.kind == Kind::Tests && u.trusted) {
+        if helper && !(tests && u.trusted) {
             s.there.push(i);
         }
     }
@@ -77,15 +79,15 @@ pub fn run(home: &Home, dir: &Path) -> Result<bool> {
     let plan = plan.unwrap_or_else(|e| {
         eprintln!("usync: only this PC, {e:#}");
         let unit = |line: String| Some(Unit { kind: checks::kind_of_line(dir, &line)?, line, here: 0, there: 0, trusted: false, said: None });
-        Plan { key: String::new(), helper: None, installing: false, units: checks::offered(dir).into_iter().filter_map(unit).collect() }
+        Plan { key: String::new(), helper: None, installing: false, playing: false, units: checks::offered(dir).into_iter().filter_map(unit).collect() }
     });
-    let Plan { key, helper, installing, units } = plan;
+    let Plan { key, helper, installing, playing, units } = plan;
     if let Some(name) = helper.as_ref().filter(|_| installing) {
         eprintln!("usync: {name} is still installing the packages of this project, so everything runs here");
     }
     let helper = helper.filter(|_| !installing);
     ensure!(!units.is_empty(), "there are no checks in the package.json of this folder that UltraSync knows");
-    let mut share = share(&units, helper.is_some());
+    let mut share = share(&units, helper.is_some(), playing);
     let name = helper.unwrap_or_default();
     if !share.there.is_empty() {
         let wants: Vec<Want> = share.there.iter().map(|i| Want { line: units[*i].line.clone(), kind: units[*i].kind }).collect();
@@ -187,15 +189,19 @@ mod tests {
     #[test]
     fn work_goes_to_both_pcs() {
         let mut units = vec![unit("npm run typecheck", Kind::Looks, true), unit("npm run lint", Kind::Looks, true), unit("npm test", Kind::Tests, true)];
-        assert_eq!(share(&units, true), Share { here: vec![2], there: vec![0, 1] });
+        assert_eq!(share(&units, true, false), Share { here: vec![2], there: vec![0, 1] });
+        // A game needs this PC.
+        assert_eq!(share(&units, true, true), Share { here: vec![], there: vec![0, 1, 2] });
         // Nothing is asked of a PC that is not there.
-        assert_eq!(share(&units, false), Share { here: vec![0, 1, 2], there: vec![] });
+        assert_eq!(share(&units, false, true), Share { here: vec![0, 1, 2], there: vec![] });
         // What is not proven yet runs on both.
         (units[1].trusted, units[2].trusted) = (false, false);
-        assert_eq!(share(&units, true), Share { here: vec![1, 2], there: vec![0, 1, 2] });
+        for playing in [false, true] {
+            assert_eq!(share(&units, true, playing), Share { here: vec![1, 2], there: vec![0, 1, 2] });
+        }
         // What is ready runs nowhere, and a build only there.
         units[2].said = Some(Said { code: 0, output: String::new(), ms: 1 });
         units.push(unit("npm run build", Kind::Other, false));
-        assert_eq!(share(&units, true), Share { here: vec![1], there: vec![0, 1, 3] });
+        assert_eq!(share(&units, true, false), Share { here: vec![1], there: vec![0, 1, 3] });
     }
 }

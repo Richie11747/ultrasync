@@ -81,8 +81,14 @@ fn guard(bin: &Path) -> String {
     format!("\"{}/usync.exe\" news {MARK}", for_shell(bin))
 }
 
+/// The command that Claude Code runs when someone writes to it. It says something only
+/// while a game is played here.
+fn game(bin: &Path) -> String {
+    format!("\"{}/usync.exe\" playing {MARK}", for_shell(bin))
+}
+
 /// Where our commands are in the settings.
-const EVENTS: [&str; 2] = ["SessionStart", "Stop"];
+const EVENTS: [&str; 3] = ["SessionStart", "Stop", "UserPromptSubmit"];
 
 /// What the settings should have of ours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -96,8 +102,10 @@ pub enum Connect {
 }
 
 impl Connect {
-    fn commands(self, bin: &Path) -> [Option<String>; 2] {
-        [(self != Self::Off).then(|| hook(bin)), (self == Self::Guard).then(|| guard(bin))]
+    /// `games` tells whether this PC gives way to them.
+    fn commands(self, bin: &Path, games: bool) -> [Option<String>; 3] {
+        let on = self != Self::Off;
+        [on.then(|| hook(bin)), (self == Self::Guard).then(|| guard(bin)), (on && games).then(|| game(bin))]
     }
 }
 
@@ -107,7 +115,7 @@ fn is_ours(hook: &Value) -> bool {
 
 /// The settings with our commands, one for each of [`EVENTS`], or without them.
 /// Everything else stays as it is, also in its order.
-fn changed(mut settings: Value, commands: [Option<String>; 2]) -> Result<Value> {
+fn changed(mut settings: Value, commands: [Option<String>; 3]) -> Result<Value> {
     let odd = || "SETTINGS_ODD: the settings of Claude Code look different than expected";
     let all = settings.as_object_mut().with_context(odd)?;
     let hooks = all.entry("hooks").or_insert_with(|| json!({})).as_object_mut().with_context(odd)?;
@@ -177,12 +185,12 @@ pub fn connect(home: &Home, to: Connect) -> Result<()> {
         put_stand_ins(home)?;
     }
     let old = read_settings(&file)?;
-    let new = changed(old.clone(), to.commands(&bin(home)))?;
+    let new = changed(old.clone(), to.commands(&bin(home), home.config()?.games))?;
     if new != old {
         // The settings may be a link to a file elsewhere, which has to stay one.
         let real = fs::canonicalize(&file).unwrap_or(file.clone());
         // What was there before us, not one of our own entries.
-        if file.exists() && changed(old.clone(), [None, None])? == old {
+        if file.exists() && changed(old.clone(), [None, None, None])? == old {
             fs::copy(&real, dir.join("settings.before-ultrasync.json")).context("keeping the old settings")?;
         }
         usync_core::config::write_json(&real, &new)?;
@@ -223,21 +231,23 @@ mod tests {
             "zebra": 1, "model": "opus", "permissions": { "deny": ["Bash(rm *)"], "allow": [] },
             "hooks": { "Stop": [{ "hooks": [] }], "SessionStart": [{ "matcher": "startup", "hooks": [{ "type": "command", "command": "echo hi" }] }] }
         });
-        let on = changed(theirs.clone(), Connect::Guard.commands(Path::new("C:\\a\\bin"))).unwrap();
+        let on = changed(theirs.clone(), Connect::Guard.commands(Path::new("C:\\a\\bin"), true)).unwrap();
         assert_eq!(on["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
         assert_eq!(on["hooks"]["SessionStart"][0], theirs["hooks"]["SessionStart"][0]);
         assert_eq!((on["hooks"]["Stop"].as_array().unwrap().len(), &on["hooks"]["Stop"][1]["hooks"][0]["command"]), (2, &json!("\"/c/a/bin/usync.exe\" news # UltraSync")));
+        assert_eq!(on["hooks"]["UserPromptSubmit"], json!([{ "hooks": [{ "type": "command", "command": "\"/c/a/bin/usync.exe\" playing # UltraSync" }] }]));
         // Another place replaces the old one, and turning it off leaves nothing.
-        let again = changed(on, Connect::On.commands(Path::new("D:\\b\\bin"))).unwrap();
+        let again = changed(on, Connect::On.commands(Path::new("D:\\b\\bin"), false)).unwrap();
         assert_eq!(again["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
         assert!(leads_to(&again, Path::new("D:\\b\\bin")) && !leads_to(&again, Path::new("C:\\a\\bin")) && !leads_to(&theirs, Path::new("D:\\b\\bin")));
         assert_eq!(again["hooks"]["Stop"], theirs["hooks"]["Stop"]);
-        let off = changed(again, [None, None]).unwrap();
+        assert!(again["hooks"]["UserPromptSubmit"].is_null(), "nobody wants to give way to games");
+        let off = changed(again, [None, None, None]).unwrap();
         assert_eq!(serde_json::to_string(&off).unwrap(), serde_json::to_string(&theirs).unwrap(), "the order counts too");
-        let empty = changed(json!({}), Connect::Guard.commands(Path::new("C:\\a"))).unwrap();
-        assert_eq!(changed(empty, [None, None]).unwrap(), json!({}));
+        let empty = changed(json!({}), Connect::Guard.commands(Path::new("C:\\a"), true)).unwrap();
+        assert_eq!(changed(empty, [None, None, None]).unwrap(), json!({}));
         for odd in [json!([]), json!({ "hooks": [] }), json!({ "hooks": { "SessionStart": "x" } })] {
-            assert!(changed(odd, [None, None]).is_err());
+            assert!(changed(odd, [None, None, None]).is_err());
         }
     }
 

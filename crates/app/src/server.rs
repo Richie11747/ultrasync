@@ -35,7 +35,7 @@ use std::{
 use tokio::net::TcpListener;
 use usync_agent::{firewall, inbox::free_folder, pair::Pairing, power, Hub};
 use usync_core::{
-    clock,
+    clock, game,
     job::detached,
     lang,
     protocol::{Mode, OpenKind, Power},
@@ -110,6 +110,8 @@ impl App {
             return Ok(());
         }
         self.hub.start()?;
+        let home = self.hub.home.clone();
+        game::watch(move || home.config().is_ok_and(|c| c.games));
         self.tasks.resume();
         tokio::spawn(self.care.clone().run());
         tokio::spawn(self.ahead.clone().run());
@@ -204,7 +206,7 @@ impl App {
             "me": {
                 "name": c.name, "system": hub.links.system(), "firewall": self.firewall.load(Ordering::Relaxed),
                 "port_error": *self.port_error.lock().unwrap(), "autostart": Shortcut::Startup.exists(), "send_to": Shortcut::SendTo.exists(),
-                "clipboard": c.clipboard, "helper": c.helper, "inbox": c.inbox()?,
+                "clipboard": c.clipboard, "games": c.games, "playing": game::playing(), "taken": game::taken(), "saving": c.games && sysinfo::saving(), "helper": c.helper, "inbox": c.inbox()?,
                 "secrets_from": c.secrets_from, "wake": c.wake, "claude": claude_code::connected(&self.hub.home),
             },
             "peers": peers,
@@ -321,6 +323,17 @@ impl App {
                 return set(&|c| c.name = name.clone());
             }
             SetClipboard { on } => return set(&|c| c.clipboard = on),
+            SetGames { on } => {
+                let r = set(&|c| c.games = on);
+                // Claude Code hears about games only as long as someone wants this.
+                let home = hub.home.clone();
+                tokio::task::spawn_blocking(move || claude_code::refresh(&home)).await?;
+                return r;
+            }
+            Playing { took } => {
+                took.into_iter().for_each(game::took);
+                return Ok(json!(game::playing()));
+            }
             SetHelper { on } => {
                 set(&|c| c.helper = on)?;
                 if on {
@@ -513,6 +526,10 @@ enum Action {
     TransfersClear,
     SetName { name: String },
     SetClipboard { on: bool },
+    /// Whether this PC gives way to games, and whether it does now.
+    SetGames { on: bool },
+    /// `took` is how long the other PC has just worked for this one, in milliseconds.
+    Playing { #[serde(default)] took: Option<u64> },
     SetHelper { on: bool },
     /// Turns this PC into a silent one, or back.
     SetSilent { on: bool },

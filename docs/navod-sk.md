@@ -89,7 +89,8 @@ Claude Code môže na druhom PC pokračovať v tvojej práci, aj keď hlavný PC
 Projekt musí byť v gite.
 
 1. Iba raz: na hlavnom PC spusti `claude setup-token` a čo vypíše, vlož v UltraSyncu
-   do **Nastavenia** → **Claude na …**.
+   do **Nastavenia** → **Claude na …**. Uloží sa sám a ukáže sa **Prihlásený**.
+   Ak nie, klikni na **Uložiť**.
 2. Klikni na **Odovzdať prácu**, vyber rozrobenú reláciu alebo napíš novú úlohu.
 3. Počkaj, kým sa ukáže **Laptop môžeš zavrieť**.
 4. Ráno si pozri výsledok: **Ukázať zmeny**, **Prevziať** alebo **Pokračovať s
@@ -142,6 +143,29 @@ testy nedelí a spustí ich všetky na druhom PC.
 
 Kým pracuješ, druhý PC robí kontroly dopredu. Keď sa potom opýtaš, výsledok je často
 hotový hneď.
+
+## Keď hráš
+
+Zapni **Nastavenia** → **Dať prednosť hrám**. UltraSync potom sám spozná, že hráš:
+
+- `usync check`, `usync run --auto` a kontroly od Clauda idú na druhý PC, ak ich vie.
+- Čo musí ostať tu (VS Code, Claude, Node, Cargo), beží, iba keď hra nechá miesto.
+- Keď je voľných menej ako 15 % pamäte, tieto programy hre uvoľnia tú, ktorú práve
+  nepoužívajú.
+- Claude sa s tvojou ďalšou správou dozvie, že hráš, a dlhé príkazy má poslať na druhý PC.
+  Ak tam chýba potrebný program, príkaz beží tu.
+- Ak je Claude na druhom PC prihlásený (pozri Nočná zmena), pri dlhšej práci sa ťa raz
+  opýta, či v nej má pokračovať tam. Claude a VS Code potom môžeš na tomto PC zavrieť.
+- V okne vidíš, koľko práce druhý PC pri hre zobral.
+- 20 sekúnd po odchode z hry je všetko ako predtým.
+
+Pomáha to, iba keď popri hre beží aj iná práca. Hra, ktorá beží sama, sa nezrýchli.
+Druhý PC jej nepožičia grafiku ani pamäť. Prehliadač a hlasový čet ostanú, ako sú.
+
+**Najprv skontroluj šetrič energie.** Windows 11 ho vie mať zapnutý, aj keď je notebook v
+nabíjačke, a UltraSync ti to v okne napíše. Vypneš ho po kliknutí na ikonu batérie vpravo
+dole. V skúšobnej hre to pridalo skoro polovicu FPS (z 80 na 119). Notebook potom viac
+hreje a môže viac hučať.
 
 ## Claude Code
 

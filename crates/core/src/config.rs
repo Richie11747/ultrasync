@@ -29,6 +29,8 @@ pub struct Config {
     pub helper: bool,
     /// Whether to share the clipboard with paired PCs. Off by default.
     pub clipboard: bool,
+    /// Whether this PC gives way to games, see [`crate::game`]. Off by default.
+    pub games: bool,
     /// Folder for received files, or none for `Downloads\\UltraSync`.
     pub inbox: Option<PathBuf>,
     /// Last commands with their folders, newest first.
@@ -56,6 +58,7 @@ impl Default for Config {
             pair_port: DEFAULT_PAIR_PORT,
             helper: false,
             clipboard: false,
+            games: false,
             inbox: None,
             recent: vec![],
             secrets_from: vec![],

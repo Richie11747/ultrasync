@@ -2,6 +2,7 @@
 pub mod account;
 pub mod clock;
 pub mod config;
+pub mod game;
 pub mod identity;
 pub mod job;
 pub mod lang;

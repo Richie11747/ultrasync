@@ -274,10 +274,12 @@ function link(p) {
   const old = p.error?.includes("protocol"), s = p.stats;
   const button = html`<button class="btn" ${act("power", { peer: p.id })}>${p.online ? L("Power", "Napájanie") : L("Wake up", "Zobudiť")}</button>`;
   return html`<div class="stack" data-key="${p.id}"><div class="pair">
-    ${pc(S.me.name, S.me.system, L("This PC", "Tento PC"), true)}
+    ${pc(S.me.name, S.me.system, S.me.playing ? L("This PC, a game has priority", "Tento PC, prednosť má hra") : L("This PC", "Tento PC"), true)}
     <div class="wire${p.online ? " on" : ""}" role="img" aria-label="${p.online ? L("Connected", "Spojené") : L("Not connected", "Nespojené")}"></div>
     ${pc(p.name, s?.system, p.online ? s?.system.cpu ?? L("Connected", "Pripojený") : silent(p) ? L("Asleep", "Spí") : L("Off, or UltraSync is not open there", "Vypnutý alebo tam nebeží UltraSync"), p.online, button)}</div>
     ${bringing(p)}
+    ${helped()}
+    ${saver()}
     ${old && !silent(p) && html`<div class="note warn"><div class="grow">${explain(p.error)}</div><button class="btn" ${act("page", { page: "settings" })}>${L("Update", "Aktualizovať")}</button></div>`}
     ${!p.online && !old && html`<div class="row soft small"><span class="grow">${absent(p)}${L("What you send or start now waits and goes as soon as it is on.", "Čo teraz pošleš alebo spustíš, počká a odíde, len čo sa zapne.")}</span><button class="btn plain" ${act("retry")}>${L("Connect now", "Spojiť hneď")}</button></div>`}</div>`;
 }
@@ -287,6 +289,20 @@ function absent(p) {
   if (silent(p) || !p.place) return;
   if (p.place.here) return html`<b>${L("It is in this network, but UltraSync does not answer there.", "Je v tejto sieti, ale UltraSync na ňom neodpovedá.")}</b> ${L("Open UltraSync on it. If its screen is dark, it is only asleep: choose Wake up.", "Otvor na ňom UltraSync. Ak má tmavú obrazovku, iba spí: zvoľ Zobudiť.")}<br>`;
   return html`<b>${L("It cannot be seen in this network.", "V tejto sieti ho nevidno.")}</b> ${L("Try Wake up. If that does not help, turn it on with its button and check that its cable goes to the same router as this PC.", "Skús Zobudiť. Ak to nepomôže, zapni ho tlačidlom a skontroluj, či jeho kábel vedie do toho istého routera ako tento PC.")}<br>`;
+}
+
+/** What the other PC has done here instead of this one while someone played. */
+function helped() {
+  const t = S.me.taken;
+  if (!t?.count) return;
+  const work = t.ms < 90000 ? `${Math.max(1, Math.round(t.ms / 1000))} s` : `${Math.round(t.ms / 60000)} min`;
+  return html`<p class="soft small">${S.me.playing ? L("Taken over from this PC during this game", "Pri tejto hre zobral tomuto PC") : L("Taken over from this PC during the last game", "Pri poslednej hre zobral tomuto PC")}: ${t.count}× ${L(`work, ${work}`, `prácu, ${work}`)}</p>`;
+}
+
+/** Windows can save energy on the charger too, and then a game gets less of it. */
+function saver() {
+  if (!S.me.saving) return;
+  return html`<p class="soft small">${L("Energy saver is on although this PC is plugged in, and it may slow games down. To turn it off, click the battery icon at the bottom right.", "Šetrič energie je zapnutý, aj keď je tento PC v nabíjačke, a môže spomaliť hry. Vypneš ho po kliknutí na ikonu batérie vpravo dole.")}</p>`;
 }
 
 /** What a silent PC is just getting from here. Nobody has to do anything about it. */
@@ -477,6 +493,7 @@ const pages = {
         ${toggle(L("This PC helps", "Tento PC pomáha"), L("The other PC may run commands here, and turn this one off or restart it. It does not fall asleep and starts UltraSync with Windows.", "Druhý PC tu môže spúšťať príkazy a tento PC vypnúť alebo reštartovať. Sám sa neuspí a UltraSync spustí s Windowsom."), m.helper, "helper")}
         ${toggle(L("Start with Windows", "Spúšťať s Windowsom"), L("Quietly, only as an icon next to the clock.", "Potichu, iba ako ikona pri hodinách."), m.autostart, "set_autostart")}
         ${toggle(L("Shared clipboard", "Spoločná schránka"), L("Copy text or a picture on one PC, paste it on the other. Turn it on on both. Passwords are left out if the password manager marks them.", "Text alebo obrázok skopíruješ na jednom PC a vložíš na druhom. Zapni ju na oboch. Heslá sa neposielajú, ak ich správca hesiel označí."), m.clipboard, "set_clipboard")}
+        ${toggle(L("Give way to games", "Dať prednosť hrám"), L("While you play, the other PC does all the checks it can, and programming tools here run only when the game leaves room, and give memory back when it runs out. Claude Code hears that you play. Browsers and voice chat stay as they are.", "Kým hráš, druhý PC robí všetky kontroly, ktoré vie, a programátorské nástroje tu bežia, iba keď hra nechá miesto, a keď dochádza pamäť, uvoľnia ju. Claude sa dozvie, že hráš. Prehliadač a hlasový čet ostanú, ako sú."), m.games, "set_games")}
         ${toggle(L("Send with the right mouse button", "Posielať pravým tlačidlom"), L("In Explorer, right click a file, then Send to, Other PC. In Windows 11 it is under Show more options.", "V Prieskumníkovi klikni pravým na súbor, potom Odoslať a Druhý PC. Vo Windows 11 je to pod Zobraziť ďalšie možnosti."), m.send_to, "set_send_to")}
         <div class="row"><div class="grow"><h3>${L("Folder for received files", "Priečinok pre prijaté súbory")}</h3><p class="soft small cut" title="${m.inbox}">${m.inbox}</p></div><button class="btn" ${act("inbox_change")}>${L("Change", "Zmeniť")}</button></div>
         ${S.peers.some(silent) && toggle(L("Wake the silent PC up together with this one", "Budiť tichý PC spolu s týmto"), L("When this PC starts or wakes up. It falls asleep again by itself.", "Keď sa tento PC zapne alebo zobudí. Zaspí potom sám."), m.wake, "set_wake")}
@@ -943,6 +960,8 @@ document.addEventListener("input", (e) => {
   if (f) ui.form[f] = v;
   if (d && ui.dialog) ui.dialog[d] = v;
   if (f || d) draw();
+  // A pasted token saves itself, because people thought that pasting was all. A shorter one may be only its first line.
+  if (f?.startsWith("token:") && e.inputType === "insertFromPaste" && /^sk-ant-.{93,}$/.test(v.replace(/\s/g, ""))) run("login_save", { peer: f.slice(6) });
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && ui.dialog) {

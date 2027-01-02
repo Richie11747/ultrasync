@@ -1,6 +1,14 @@
 use serde::{Deserialize, Serialize};
-use std::ptr::null_mut;
+use std::{
+    ffi::c_void,
+    ptr::null_mut,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Once,
+    },
+};
 use sysinfo::System;
+use windows_sys::core::GUID;
 use windows_sys::Win32::{
     Foundation::FILETIME,
     NetworkManagement::IpHelper::{
@@ -8,9 +16,10 @@ use windows_sys::Win32::{
         IP_ADAPTER_ADDRESSES_LH,
     },
     System::{
-        Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+        Power::{GetSystemPowerStatus, PowerSettingRegisterNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS},
         Threading::GetSystemTimes,
     },
+    UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -121,6 +130,34 @@ pub fn on_battery() -> bool {
     }
 }
 
+/// `GUID_ENERGY_SAVER_STATUS`: 0 is off, 1 and 2 are two strengths of it.
+const ENERGY_SAVER: GUID = GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
+static SAVER: AtomicU32 = AtomicU32::new(0);
+
+/// Whether Windows saves energy although this PC is plugged in. The older question about
+/// the battery does not tell. Windows calls back shortly after the first time this is
+/// asked and then on every change; versions that do not know this setting never do.
+pub fn saving() -> bool {
+    static ASK: Once = Once::new();
+    ASK.call_once(|| {
+        let me = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(saver), Context: null_mut() };
+        let mut handle = null_mut();
+        // SAFETY: Windows copies the parameters, and the callback lives as long as we do.
+        unsafe { PowerSettingRegisterNotification(&ENERGY_SAVER, DEVICE_NOTIFY_CALLBACK, (&raw const me).cast_mut().cast(), &mut handle) };
+    });
+    SAVER.load(Ordering::Relaxed) != 0 && !on_battery()
+}
+
+/// # Safety
+/// Only for Windows, which gives a valid setting or none.
+unsafe extern "system" fn saver(_: *const c_void, _: u32, setting: *const c_void) -> u32 {
+    let s = setting.cast::<POWERBROADCAST_SETTING>();
+    if !s.is_null() && (*s).DataLength == 4 {
+        SAVER.store((&raw const (*s).Data).cast::<u32>().read_unaligned(), Ordering::Relaxed);
+    }
+    0
+}
+
 /// Memory of this PC in bytes.
 pub fn ram_total() -> u64 {
     static TOTAL: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
@@ -142,6 +179,33 @@ pub fn ram_available() -> u64 {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_change_of_the_energy_saver_is_noticed() {
+        // Said the way Windows says it, because a test must not change the real setting.
+        for (status, len, now) in [(1u32, 4, 1), (0, 4, 0), (2, 4, 2), (0, 1, 2)] {
+            let mut said = [0u32; 6];
+            let s = POWERBROADCAST_SETTING { PowerSetting: ENERGY_SAVER, DataLength: len, Data: [0] };
+            // SAFETY: the buffer has room for the header and four bytes of data.
+            unsafe {
+                std::ptr::copy_nonoverlapping((&raw const s).cast::<u8>(), said.as_mut_ptr().cast(), 20);
+                said[5] = status;
+                saver(null_mut(), 0, said.as_ptr().cast());
+            }
+            assert_eq!(SAVER.load(Ordering::Relaxed), now);
+        }
+        // SAFETY: nothing is allowed.
+        unsafe { saver(null_mut(), 0, null_mut()) };
+        assert_eq!(SAVER.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    #[ignore = "tells what this PC says now"]
+    fn energy_saver_here() {
+        saving();
+        std::thread::sleep(Duration::from_millis(500));
+        println!("saver {}, plugged in {}, saving {}", SAVER.load(Ordering::Relaxed), !on_battery(), saving());
+    }
 
     #[test]
     fn a_busy_processor_is_seen() {

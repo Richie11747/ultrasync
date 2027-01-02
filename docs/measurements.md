@@ -228,6 +228,57 @@ the same command. Every round changes the file again.
 - Here the first division was already a good one. A project with less luck pays with one
   or two runs that are longer than on one PC.
 
+## Other work during a game
+
+On 2026-12-31 on the laptop (i5-1345U, Iris Xe), which has a much better graphics chip
+than the desktop (HD 530). The game was a pretended one: a picture in full HD drawn with
+Direct3D 11, and some work for the processor before each. The other work were 8 threads in
+Node. The three ways took turns every 1.5 s, 30 times each, because a real game was open
+too and disturbed everything:
+
+| Other work | Pictures a second | Worst 1 % |
+|---|---|---|
+| none here, as when the other PC does it | 48.5 | 91 ms |
+| here, but giving way | 33.7 | 92 ms |
+| here as usual | 30.5 | 105 ms |
+
+- Compared in pairs, no work here gave 43 % more pictures than work as usual (better in 23
+  of 30), and work that gives way 13 % more (better in 22 of 30). It did a quarter less.
+- A first try with 5 s for each way and 5 rounds showed nothing, because the differences
+  between the rounds were larger than those between the ways.
+- With a real game in front, UltraSync recognized it, left its priority alone and slowed 39
+  processes of VS Code, Claude Code and Node down. Turned off, all were as before.
+- Windows passes a low priority on to whatever a slow program starts, so at first a server
+  started during a game stayed slow after it. Now it gets the usual priority back too.
+  A game that a slow program has started is never left slow.
+- Looking at another window for 5 s in the middle of a game changed nothing, as intended.
+  After the game had ended, all tools had their usual priority again within 19 s.
+- With a real game in front, the processor was 54 to 91 % busy, of which the game
+  took 24, but its graphics only 17 %. So the processor is what others should leave alone.
+- At 85 % of the memory in use, the tools went from 2.4 to 0.3 GB, and after 20 minutes
+  of work they had 1.5. 3.6 GB were free before and 6.0 then, but other programs come and
+  go too.
+- A program that only this PC has made `usync run --auto` fail during a game. Now it asks
+  first, and runs such a command here. 8 s of work on the desktop took 10.7 s in all.
+- **Not measured:** pictures a second in a real game.
+
+## Energy saver at the charger
+
+On 2027-01-01 on the same laptop, plugged in, 58 °C, power mode Balanced. Windows had its
+energy saver always on. The same pretended game ran alone, three times 10 s for each line,
+first with the saver, then without, then with it again:
+
+| Energy saver | Full HD | 1280 × 720 | Worst 1 %, Full HD | Power of the chip, Full HD |
+|---|---|---|---|---|
+| on | 80 | 107 | 17.8 ms | 6.7 W |
+| off | 119 | 177 | 13.8 ms | 10.2 W |
+
+- With the saver on, the processor ran at 66 to 79 % of its nominal speed, without it at
+  118 to 181 %. No run with it on was as fast as any without it.
+- Choosing another power mode changed nothing as long as the saver was on.
+- **Not measured:** a real game. One that already reaches the limit of the screen, often
+  60, cannot show more.
+
 ## Still open
 
 - A pulled cable, and falling asleep and waking up as a silent PC.
